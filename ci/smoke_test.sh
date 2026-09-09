@@ -21,11 +21,12 @@ docker build -f "$REPO_ROOT/docker/runtime.Dockerfile" -t "$IMAGE" "$REPO_ROOT"
 echo "== writing synthetic fixture =="
 mkdir -p "$FIXTURE_DIR/scenarios/000000"
 dr python3.12 -c "
-import json
+import json, os
 import numpy as np
 import open3d as o3d
 from PIL import Image
 
+os.makedirs('/fixture/scenarios/000000', exist_ok=True)
 rng = np.random.default_rng(0)
 map_pts = np.concatenate([
     rng.normal([5, 5, 0.5], 0.3, size=(300, 3)),

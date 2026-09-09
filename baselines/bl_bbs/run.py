@@ -27,22 +27,58 @@ SENSOR_HEIGHT_M = 1.0  # fixed rig height (see docs/SENSORS.md); ICP needs
 
 
 def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width: float,
-                  slice_bands, slice_weights, query_half_extent_m: float):
+                  slice_bands, slice_weights, query_half_extent_m: float,
+                  return_candidates: bool = False):
     lidar_path = os.path.join(scenario_dir, "lidar.pcd")
     scan = np.asarray(o3d.io.read_point_cloud(lidar_path).points)
 
-    x, y, yaw, score, per_slice = match_scan_to_map(
+    if not return_candidates:
+        x, y, yaw, score, per_slice = match_scan_to_map(
+            scan, map_points, length, width, slice_bands, slice_weights,
+            resolution=RESOLUTION_M, yaw_step_deg=YAW_STEP_DEG, query_half_extent_m=query_half_extent_m,
+        )
+
+        local_map = crop_map_near(map_points, x, y, ICP_CROP_RADIUS_M)
+        if local_map.shape[0] > 100:
+            x, y, yaw, fitness = refine_pose(scan, local_map, x, y, yaw, init_z=SENSOR_HEIGHT_M)
+        else:
+            fitness = 0.0
+        return x, y, yaw, score, fitness, per_slice
+
+    candidates = match_scan_to_map(
         scan, map_points, length, width, slice_bands, slice_weights,
         resolution=RESOLUTION_M, yaw_step_deg=YAW_STEP_DEG, query_half_extent_m=query_half_extent_m,
+        return_candidates=True, raw_top_k=30, max_candidates=20,
     )
 
-    local_map = crop_map_near(map_points, x, y, ICP_CROP_RADIUS_M)
-    if local_map.shape[0] > 100:
-        x, y, yaw, fitness = refine_pose(scan, local_map, x, y, yaw, init_z=SENSOR_HEIGHT_M)
-    else:
-        fitness = 0.0
+    refined = []
+    for cand in candidates:
+        x, y, yaw = cand["x"], cand["y"], cand["yaw"]
+        local_map = crop_map_near(map_points, x, y, ICP_CROP_RADIUS_M)
+        if local_map.shape[0] > 100:
+            x, y, yaw, fitness = refine_pose(scan, local_map, x, y, yaw, init_z=SENSOR_HEIGHT_M)
+        else:
+            fitness = 0.0
+        refined.append({
+            "x": x, "y": y, "yaw": yaw, "score": cand["score"], "fitness": fitness,
+            "per_slice": cand.get("per_slice"),
+        })
 
-    return x, y, yaw, score, fitness, per_slice
+    if not refined:
+        x, y, yaw, score, per_slice = match_scan_to_map(
+            scan, map_points, length, width, slice_bands, slice_weights,
+            resolution=RESOLUTION_M, yaw_step_deg=YAW_STEP_DEG,
+            query_half_extent_m=query_half_extent_m,
+        )
+        local_map = crop_map_near(map_points, x, y, ICP_CROP_RADIUS_M)
+        if local_map.shape[0] > 100:
+            x, y, yaw, fitness = refine_pose(scan, local_map, x, y, yaw, init_z=SENSOR_HEIGHT_M)
+        else:
+            fitness = 0.0
+        refined.append({"x": x, "y": y, "yaw": yaw, "score": score, "fitness": fitness,
+                        "per_slice": per_slice})
+
+    return refined
 
 
 # Scenarios are independent and numpy's FFT is single-threaded, so a
@@ -69,11 +105,11 @@ def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weigh
 
 def _run_one(scenario_id: str):
     t0 = time.time()
-    result = run_scenario(
+    hypotheses = run_scenario(
         os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"],
         _CTX["length"], _CTX["width"], _CTX["slice_bands"], _CTX["slice_weights"],
-        _CTX["query_half_extent_m"])
-    return (scenario_id, *result, time.time() - t0)
+        _CTX["query_half_extent_m"], return_candidates=True)
+    return (scenario_id, hypotheses, time.time() - t0)
 
 
 def main():
@@ -119,13 +155,26 @@ def main():
             results = pool.map(_run_one, scenario_ids)
 
     cpu_sec_total = sum(r[-1] for r in results)
-    for scenario_id, x, y, yaw, score, fitness, per_slice, elapsed in results:
-        # answers are in the ORIGINAL map frame (undo the shift above)
-        T = pose_matrix_from_xy_yaw(x + x_min, y + y_min, yaw, z=SENSOR_HEIGHT_M)
-        writer.add(scenario_id, T, weight=1.0, k=0)
-        print(f"{scenario_id}: pose=({x + x_min:.2f}, {y + y_min:.2f}, yaw={np.degrees(yaw):.1f}deg) "
-              f"score={score:.1f} icp_fitness={fitness:.2f} slices={[f'{s:.1f}' for s in per_slice]} "
-              f"({elapsed:.1f}s)")
+    for scenario_id, hypotheses, elapsed in results:
+        scores = np.asarray([hyp["score"] for hyp in hypotheses], dtype=np.float64)
+        total_score = float(scores.sum()) if scores.size else 0.0
+        if total_score > 0:
+            weights = scores / total_score
+        else:
+            weights = np.full(len(hypotheses), 1.0 / len(hypotheses)) if hypotheses else np.array([1.0])
+        weights = np.round(weights, 4)
+        excess = weights.sum() - 1.0
+        if excess > 0:
+            weights[np.argmax(weights)] -= excess
+
+        for k, (hyp, w) in enumerate(zip(hypotheses, weights)):
+            x, y, yaw = hyp["x"], hyp["y"], hyp["yaw"]
+            # answers are in the ORIGINAL map frame (undo the shift above)
+            T = pose_matrix_from_xy_yaw(x + x_min, y + y_min, yaw, z=SENSOR_HEIGHT_M)
+            writer.add(scenario_id, T, weight=float(w), k=k)
+            print(f"{scenario_id}[{k}]: pose=({x + x_min:.2f}, {y + y_min:.2f}, yaw={np.degrees(yaw):.1f}deg) "
+                  f"score={hyp['score']:.1f} icp_fitness={hyp['fitness']:.2f} "
+                  f"slices={[f'{s:.1f}' for s in hyp.get('per_slice', [])]} ({elapsed:.1f}s)")
 
     writer.write()
     write_submission_meta(

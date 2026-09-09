@@ -57,6 +57,61 @@ def rotate_points_2d(points: np.ndarray, yaw: float) -> np.ndarray:
     return out
 
 
+def angular_distance(a: float, b: float) -> float:
+    """Signed shortest angular distance in radians, wrapped to [-pi, pi]."""
+    return float(np.abs((a - b + np.pi) % (2.0 * np.pi) - np.pi))
+
+
+def nms_candidates(candidates: list, xy_nms_radius_m: float = 5.0,
+                   yaw_nms_radius_deg: float = 6.0):
+    """Keep only the strongest, spatially/yaw-distinct candidates from a raw peak list."""
+    keep = []
+    yaw_limit = np.deg2rad(yaw_nms_radius_deg)
+    for cand in sorted(candidates, key=lambda c: c["score"], reverse=True):
+        is_duplicate = False
+        for prior in keep:
+            xy_dist = np.hypot(cand["x"] - prior["x"], cand["y"] - prior["y"])
+            yaw_dist = angular_distance(cand["yaw"], prior["yaw"])
+            if xy_dist <= xy_nms_radius_m and yaw_dist <= yaw_limit:
+                is_duplicate = True
+                break
+        if not is_duplicate:
+            keep.append(cand)
+    return keep
+
+
+def extract_peak_candidates(combined: np.ndarray, resolution: float, yaw: float,
+                            per_slice: list = None, raw_top_k: int = 30,
+                            xy_nms_radius_m: float = 5.0, yaw_nms_radius_deg: float = 6.0):
+    """Return a list of local maxima from a correlation heatmap, sorted by score."""
+    if combined.size == 0:
+        return []
+
+    padded = np.pad(combined, 1, mode="constant", constant_values=-np.inf)
+    local = np.ones_like(combined, dtype=bool)
+    for di, dj in [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]:
+        local &= combined >= padded[1 + di:1 + di + combined.shape[0], 1 + dj:1 + dj + combined.shape[1]]
+
+    ys, xs = np.where(local)
+    raw = []
+    for i, j in zip(ys, xs):
+        score = float(combined[i, j])
+        cand = {
+            "x": float(i * resolution),
+            "y": float(j * resolution),
+            "yaw": float(yaw),
+            "score": score,
+        }
+        if per_slice is not None:
+            cand["per_slice"] = [float(s[i, j]) for s in per_slice]
+        raw.append(cand)
+
+    raw.sort(key=lambda c: c["score"], reverse=True)
+    raw = raw[: max(1, raw_top_k)]
+    return nms_candidates(raw, xy_nms_radius_m=xy_nms_radius_m,
+                          yaw_nms_radius_deg=yaw_nms_radius_deg)
+
+
 def correlate_translation_full(query_grid: np.ndarray, map_grid: np.ndarray):
     """Uncropped 2D cross-correlation, shape (mnx+qnx-1, mny+qny-1): result[p, q] is the score
     when query_grid's (0, 0) sits at map-relative (p-(qnx-1), q-(qny-1)), including negative
@@ -112,10 +167,12 @@ def reference_point_scores(full_corr: np.ndarray, qnx: int, qny: int, ref_i: int
 def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
                        length: float, width: float, slice_bands, slice_weights=None,
                        resolution: float = 0.25, yaw_step_deg: float = 3.0,
-                       query_half_extent_m: float = 75.0):
-    """Exhaustive SE(2) correlative match. Returns (best_x, best_y, best_yaw, best_score,
-    per_slice_scores_at_best); per_slice_scores lets a caller print the "ceiling saves you"
-    breakdown."""
+                       query_half_extent_m: float = 75.0, return_candidates: bool = False,
+                       raw_top_k: int = 30, max_candidates: int = 20,
+                       xy_nms_radius_m: float = 5.0, yaw_nms_radius_deg: float = 6.0):
+    """Exhaustive SE(2) correlative match. Returns either the legacy single-best tuple
+    or, when return_candidates=True, a sorted list of NMS-separated candidate dicts.
+    Each dict includes x, y, yaw, score and per-slice values."""
     weights = slice_weights or [1.0] * len(slice_bands)
     map_grids = [rasterize_slice(map_points, 0.0, 0.0, length, width, resolution, z_lo, z_hi).grid
                  for z_lo, z_hi in slice_bands]
@@ -126,6 +183,7 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
 
     yaws = np.arange(0.0, 2 * np.pi, np.radians(yaw_step_deg))
     best = (0.0, 0.0, 0.0, -np.inf, None)
+    all_candidates = []
 
     # every query grid has the same shape regardless of yaw, so each slice's
     # map FFT can be built once here instead of once per yaw
@@ -150,5 +208,28 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
         if score > best[3]:
             best = (i * resolution, j * resolution, float(yaw), score,
                     [float(s[i, j]) for s in per_slice])
+
+        local_candidates = extract_peak_candidates(
+            combined, resolution, yaw, per_slice=per_slice,
+            raw_top_k=raw_top_k, xy_nms_radius_m=xy_nms_radius_m,
+            yaw_nms_radius_deg=yaw_nms_radius_deg,
+        )
+        all_candidates.extend(local_candidates)
+
+    if return_candidates:
+        candidates = sorted(all_candidates, key=lambda c: c["score"], reverse=True)
+        candidates = nms_candidates(candidates, xy_nms_radius_m=xy_nms_radius_m,
+                                   yaw_nms_radius_deg=yaw_nms_radius_deg)
+        if max_candidates is not None and len(candidates) > max_candidates:
+            candidates = candidates[:max_candidates]
+        if not candidates:
+            candidates.append({
+                "x": best[0],
+                "y": best[1],
+                "yaw": float(best[2]),
+                "score": float(best[3]),
+                "per_slice": best[4],
+            })
+        return candidates
 
     return best
