@@ -1,0 +1,26 @@
+map: 8803272 pts, 161.24x98.42m, query_half_extent=39.37m  (setup 7.54s)
+match_scan_to_map supports return_candidates: False
+repeat 0: scan=57484 pts, 1 ICP refinements, wall=14.15s
+
+=== per-stage timing (1 run(s)) (14.150s total) ===
+stage                             seconds   % wall    calls
+------------------------------------------------------------
+yaw_loop:correlate                  9.187    64.9%      690
+map_rasterize (5 bands)             2.216    15.7%        1
+yaw_loop:query_rasterize            1.320     9.3%      690
+icp:registration                    0.382     2.7%        1
+unaccounted (loop overhead)         0.260     1.8%         
+yaw_loop:reindex                    0.242     1.7%      690
+icp:crop                            0.204     1.4%        1
+yaw_loop:rotate                     0.141     1.0%      138
+icp:estimate_normals                0.107     0.8%        1
+map_fft (5 bands)                   0.072     0.5%        5
+scan_load                           0.018     0.1%        1
+yaw_loop (TOTAL)                   10.891  (subtotal)         
+
+=== map rasterization by band (point-count driven) ===
+map_rast[9.63]                      0.899
+map_rast[-0.06]                     0.546
+map_rast[0.96]                      0.427
+map_rast[3.51]                      0.218
+map_rast[6.57]                      0.127
