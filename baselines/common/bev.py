@@ -68,16 +68,55 @@ def correlate_translation_full(query_grid: np.ndarray, map_grid: np.ndarray):
     return correlate_translation_full_precomputed(query_grid, map_f, map_shape)
 
 
+# Both transforms are fed real occupancy grids and produce a real correlation,
+# so the correlation is computed with the real FFT (rfft2/irfft2): half the
+# spectrum, half the flops, half the memory of the naive complex fft2/ifft2.
+#
+# The padded length per axis must be >= mnx+qnx-1 (the full cross-correlation
+# extent) to avoid circular wrap, but is otherwise free. numpy's FFT is fastest
+# on lengths whose prime factors are all small; a prime length such as the 709
+# this padding produced on the dev map forces pocketfft onto Bluestein's
+# algorithm, which is several times slower per transform. `_next_smooth` rounds
+# each axis up to the nearest 5-smooth length (720 in that case), which costs
+# ~nothing in cells but removes the Bluestein fallback entirely.
+_SMOOTH_PRIMES = (2, 3, 5)
+
+
+def _next_smooth(n: int) -> int:
+    """Smallest integer >= n with no prime factor above 5."""
+    cand = n
+    while True:
+        x = cand
+        for p in _SMOOTH_PRIMES:
+            while x % p == 0:
+                x //= p
+        if x == 1:
+            return cand
+        cand += 1
+
+
+def _conv_pad_shape(mnx: int, mny: int, qnx: int, qny: int):
+    """FFT transform shape for correlating a (mnx, mny) map with a (qnx, qny)
+    query: the minimal alias-free length per axis, rounded up to a 5-smooth
+    length so numpy's FFT never falls back to Bluestein's algorithm."""
+    return (_next_smooth(mnx + qnx), _next_smooth(mny + qny))
+
+
 def precompute_map_fft(map_grid: np.ndarray, qnx: int, qny: int):
     """The map's demeaned FFT, which is loop-invariant across yaw hypotheses:
     only the query rotates, the map never does. Computing it inside the yaw
     loop costs one of the three transforms per (yaw, slice) for nothing, at
     120 yaws x 5 slices that is 600 map FFTs where 5 suffice.
 
+    Uses the real FFT (grids are real) at a smooth padded shape; see the
+    module notes above _next_smooth.
+
     Returns (map_f, map_shape) for correlate_translation_full_precomputed.
     """
     mnx, mny = map_grid.shape
-    return np.fft.fft2(map_grid - map_grid.mean(), s=(mnx + qnx, mny + qny)), (mnx, mny)
+    pad = _conv_pad_shape(mnx, mny, qnx, qny)
+    map_f = np.fft.rfft2(map_grid - map_grid.mean(), s=pad)
+    return map_f, (mnx, mny)
 
 
 def correlate_translation_full_precomputed(query_grid: np.ndarray, map_f: np.ndarray, map_shape):
@@ -87,8 +126,9 @@ def correlate_translation_full_precomputed(query_grid: np.ndarray, map_f: np.nda
     """
     mnx, mny = map_shape
     qnx, qny = query_grid.shape
-    query_f = np.fft.fft2(query_grid[::-1, ::-1], s=(mnx + qnx, mny + qny))
-    corr = np.fft.ifft2(map_f * query_f).real
+    pad = _conv_pad_shape(mnx, mny, qnx, qny)
+    query_f = np.fft.rfft2(query_grid[::-1, ::-1], s=pad)
+    corr = np.fft.irfft2(map_f * query_f, s=pad)
     return corr[:mnx + qnx - 1, :mny + qny - 1], (qnx, qny)
 
 
