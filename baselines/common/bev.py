@@ -152,10 +152,19 @@ def reference_point_scores(full_corr: np.ndarray, qnx: int, qny: int, ref_i: int
 def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
                        length: float, width: float, slice_bands, slice_weights=None,
                        resolution: float = 0.25, yaw_step_deg: float = 3.0,
-                       query_half_extent_m: float = 75.0):
+                       query_half_extent_m: float = 75.0,
+                       fine_yaw_step_deg: float = None, fine_yaw_win_deg: float = 4.5):
     """Exhaustive SE(2) correlative match. Returns (best_x, best_y, best_yaw, best_score,
     per_slice_scores_at_best); per_slice_scores lets a caller print the "ceiling saves you"
-    breakdown."""
+    breakdown.
+
+    The coarse pass samples yaw on the fixed `yaw_step_deg` grid, so the true yaw can fall up
+    to half a step away from any sample (1.5 deg on the default 3 deg grid). That is enough
+    query mis-rotation for a near-identical bay a hundred metres away to out-score the true
+    one (scenario 000014). Passing a nonzero `fine_yaw_step_deg` enables a second pass that
+    re-correlates at fine yaw steps across a +-`fine_yaw_win_deg` window centred on the coarse
+    winner (translation free to move), keeping the best of the two passes. Default None keeps
+    the single coarse pass, so existing callers and baselines are unaffected."""
     weights = slice_weights or [1.0] * len(slice_bands)
     map_grids = [rasterize_slice(map_points, 0.0, 0.0, length, width, resolution, z_lo, z_hi).grid
                  for z_lo, z_hi in slice_bands]
@@ -172,7 +181,9 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
     qn = max(1, int(np.ceil(2 * query_half_extent_m / resolution)))
     map_ffts = [precompute_map_fft(g, qn, qn) for g in map_grids]
 
-    for yaw in yaws:
+    def search_yaw(yaw: float):
+        """Correlate the scan rotated to one yaw over every translation; returns
+        (i, j, score, per_slice_grids) of the argmax cell."""
         rotated = rotate_points_2d(scan_local, yaw)
         per_slice = []
         combined = np.zeros((nx, ny), dtype=np.float32)
@@ -184,11 +195,26 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
             slice_scores = reference_point_scores(full_corr, qnx, qny, ref_px, ref_px, nx, ny)
             per_slice.append(slice_scores)
             combined += w * slice_scores
-
         i, j = np.unravel_index(np.argmax(combined), combined.shape)
-        score = float(combined[i, j])
+        return i, j, float(combined[i, j]), per_slice
+
+    for yaw in yaws:
+        i, j, score, per_slice = search_yaw(yaw)
         if score > best[3]:
             best = (i * resolution, j * resolution, float(yaw), score,
                     [float(s[i, j]) for s in per_slice])
+
+    if fine_yaw_step_deg is not None and fine_yaw_step_deg > 0.0:
+        # coarse winner is already evaluated; sweep the window around it and skip that centre
+        c_deg = np.degrees(best[2])
+        fine_yaws = np.arange(c_deg - fine_yaw_win_deg, c_deg + fine_yaw_win_deg
+                              + fine_yaw_step_deg / 2, fine_yaw_step_deg)
+        fine_yaws = fine_yaws[np.abs(fine_yaws - c_deg) > 1e-9]
+        for yaw_deg in fine_yaws:
+            yaw = np.radians(yaw_deg)
+            i, j, score, per_slice = search_yaw(yaw)
+            if score > best[3]:
+                best = (i * resolution, j * resolution, float(yaw), score,
+                        [float(s[i, j]) for s in per_slice])
 
     return best

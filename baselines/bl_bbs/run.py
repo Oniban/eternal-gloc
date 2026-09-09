@@ -21,6 +21,12 @@ from common.submission_writer import SubmissionWriter, write_submission_meta, po
 
 RESOLUTION_M = 0.25
 YAW_STEP_DEG = 3.0
+# The 3-deg coarse grid never samples the true yaw more precisely than +-1.5 deg. At that
+# mis-rotation a near-identical bay can beat the true one (scenario 000014), so after the
+# coarse argmax we re-correlate on a fine yaw grid in a window around it (translation free
+# to move) and keep whichever of the two passes scores higher. 0.0 disables the fine pass.
+FINE_YAW_STEP_DEG = 0.5
+FINE_YAW_WIN_DEG = 4.5
 ICP_CROP_RADIUS_M = 5.0
 SENSOR_HEIGHT_M = 1.0  # fixed rig height (see docs/SENSORS.md); ICP needs
                        # this as initial Z to find correspondences
@@ -34,6 +40,7 @@ def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width
     x, y, yaw, score, per_slice = match_scan_to_map(
         scan, map_points, length, width, slice_bands, slice_weights,
         resolution=RESOLUTION_M, yaw_step_deg=YAW_STEP_DEG, query_half_extent_m=query_half_extent_m,
+        fine_yaw_step_deg=FINE_YAW_STEP_DEG, fine_yaw_win_deg=FINE_YAW_WIN_DEG,
     )
 
     local_map = crop_map_near(map_points, x, y, ICP_CROP_RADIUS_M)
@@ -131,6 +138,7 @@ def main():
     write_submission_meta(
         args.out + ".meta.json", method_name="bl_bbs", runtime_sec_total=time.time() - t_start,
         params={"resolution_m": RESOLUTION_M, "yaw_step_deg": YAW_STEP_DEG,
+                "fine_yaw_step_deg": FINE_YAW_STEP_DEG, "fine_yaw_win_deg": FINE_YAW_WIN_DEG,
                 "icp_crop_radius_m": ICP_CROP_RADIUS_M, "slice_weights": slice_weights,
                  "workers": workers, "cpu_sec_total": cpu_sec_total},
         n_scenarios=len(scenario_ids),
