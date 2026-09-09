@@ -91,7 +91,9 @@ def _run_one(scenario_id):
     K = K_from_camera_info(camera_info)
     T_base_camera = T_base_camera_from_calib(calib)
     width_img, height_img = camera_info["width"], camera_info["height"]
-    image_edges = image_edge_map(image)
+    from cnn_edge import CNNEdgeDetector
+    cnn_detector = CNNEdgeDetector("/workspace/models/edge_cnn.onnx")
+    image_edges = cnn_detector(image)
 
     scored = []
     for hyp in refined:
