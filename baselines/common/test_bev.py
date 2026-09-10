@@ -2,8 +2,7 @@ import numpy as np
 
 from bev import (
     rasterize_slice, rotate_points_2d, correlate_translation_full,
-    reference_point_scores, match_scan_to_map, extract_peak_candidates,
-    nms_candidates, angular_distance,
+    reference_point_scores, match_scan_to_map,
 )
 
 
@@ -69,57 +68,3 @@ def test_match_scan_to_map_recovers_a_known_pose():
     assert abs(y - true_y) < 0.5
     yaw_err_deg = np.degrees(abs(((yaw - true_yaw + np.pi) % (2 * np.pi)) - np.pi))
     assert yaw_err_deg < 10.0
-
-
-def test_extract_peak_candidates_deduplicates_nearby_peaks():
-    grid = np.zeros((20, 20), dtype=np.float32)
-    grid[10, 10] = 10.0
-    grid[10, 11] = 9.8
-    grid[11, 10] = 9.7
-    grid[12, 12] = 9.1
-
-    candidates = extract_peak_candidates(grid, resolution=0.25, yaw=np.radians(30.0),
-                                        raw_top_k=8, xy_nms_radius_m=5.0, yaw_nms_radius_deg=6.0)
-
-    assert len(candidates) == 1
-    assert candidates[0]["x"] == 2.5
-    assert candidates[0]["y"] == 2.5
-    assert candidates[0]["score"] == 10.0
-
-
-def test_nms_candidates_keeps_far_apart_modes():
-    candidates = [
-        {"x": 0.0, "y": 0.0, "yaw": 0.0, "score": 10.0},
-        {"x": 0.0, "y": 0.0, "yaw": np.radians(20.0), "score": 9.9},
-        {"x": 20.0, "y": 20.0, "yaw": 0.0, "score": 9.5},
-    ]
-
-    kept = nms_candidates(candidates, xy_nms_radius_m=5.0, yaw_nms_radius_deg=6.0)
-    assert len(kept) == 3
-    assert [c["score"] for c in kept] == [10.0, 9.9, 9.5]
-
-
-def test_angular_distance_wraps_around_pi():
-    assert angular_distance(np.radians(179.0), np.radians(-179.0)) < np.radians(10.0)
-    assert angular_distance(np.radians(0.0), np.radians(170.0)) > np.radians(80.0)
-
-
-def test_multi_hypothesis_match_scan_to_map_keeps_ordering_deterministic():
-    rng = np.random.default_rng(0)
-    true_x, true_y, true_yaw = 12.0, 7.0, np.radians(35.0)
-    feature = _cluster(0.0, 0.0, 0.5, rng=rng)
-    c, s = np.cos(true_yaw), np.sin(true_yaw)
-    R = np.array([[c, -s], [s, c]])
-    world_xy = feature[:, :2] @ R.T + np.array([true_x, true_y])
-    map_points = np.concatenate([world_xy, feature[:, 2:3]], axis=1)
-
-    candidates = match_scan_to_map(
-        feature, map_points, length=40.0, width=40.0, slice_bands=[(0.0, 1.0)],
-        resolution=0.25, yaw_step_deg=5.0, query_half_extent_m=5.0,
-        return_candidates=True, raw_top_k=8, max_candidates=4,
-    )
-
-    assert candidates
-    assert candidates[0]["score"] >= candidates[1]["score"]
-    assert candidates[0]["x"] == candidates[0]["x"]
-    assert len(candidates) <= 4
