@@ -172,6 +172,9 @@ def batch_generate_scenarios(map_path: str, base_dir: str, num_scenarios: int = 
 
 
 if __name__ == "__main__":
+    # Forces a unique, time-based seed for every script execution
+    np.random.seed(int(time.time()))
+    
     # Point base_dir to scenarios/dev so it writes straight to your existing evaluation folder
     batch_generate_scenarios(
         map_path="map/prior_map.pcd",
