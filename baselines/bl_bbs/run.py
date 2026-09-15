@@ -17,6 +17,7 @@ import open3d as o3d
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from common.bev import build_slice_bands, match_scan_to_map
 from common.icp import refine_pose, crop_map_near
+from common.pcd import load_xyz_f32
 from common.orientation import dominant_normal, yaw_candidates_deg
 from common.submission_writer import SubmissionWriter, write_submission_meta, pose_matrix_from_xy_yaw
 
@@ -73,9 +74,9 @@ def _pruned_yaws(scan: np.ndarray, map_orientation):
 
 def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width: float,
                   slice_bands, slice_weights, query_half_extent_m: float,
-                  map_orientation=None):
+                  map_orientation=None, return_pruned: bool = False):
     lidar_path = os.path.join(scenario_dir, "lidar.pcd")
-    scan = np.asarray(o3d.io.read_point_cloud(lidar_path).points)
+    scan = np.asarray(o3d.io.read_point_cloud(lidar_path).points).astype(np.float32)
 
     yaw_candidates = _pruned_yaws(scan, map_orientation)
 
@@ -92,7 +93,9 @@ def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width
     else:
         fitness = 0.0
 
-    return x, y, yaw, score, fitness, per_slice, yaw_candidates is not None
+    if return_pruned:
+        return x, y, yaw, score, fitness, per_slice, yaw_candidates is not None
+    return x, y, yaw, score, fitness, per_slice
 
 
 # Scenarios are independent and numpy's FFT is single-threaded, so a
@@ -111,8 +114,9 @@ _CTX = {}
 
 def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weights,
                   query_half_extent_m, scenarios, map_orientation):
-    map_points = np.asarray(o3d.io.read_point_cloud(map_path).points)
-    _CTX.update(scenarios=scenarios, map_points=map_points - np.array([x_min, y_min, 0.0]),
+    map_points = load_xyz_f32(map_path)
+    _CTX.update(scenarios=scenarios,
+                map_points=map_points - np.array([x_min, y_min, 0.0], dtype=np.float32),
                 length=length, width=width, slice_bands=slice_bands,
                 slice_weights=slice_weights, query_half_extent_m=query_half_extent_m,
                 map_orientation=map_orientation)
@@ -123,7 +127,7 @@ def _run_one(scenario_id: str):
     result = run_scenario(
         os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"],
         _CTX["length"], _CTX["width"], _CTX["slice_bands"], _CTX["slice_weights"],
-        _CTX["query_half_extent_m"], _CTX["map_orientation"])
+        _CTX["query_half_extent_m"], _CTX["map_orientation"], return_pruned=True)
     return (scenario_id, *result, time.time() - t0)
 
 
@@ -139,14 +143,13 @@ def main():
                               "120-hypothesis coarse sweep (the pre-pruning behaviour)")
     args = parser.parse_args()
 
-    map_pcd = o3d.io.read_point_cloud(args.map)
-    map_points = np.asarray(map_pcd.points)
-    x_min, x_max = map_points[:, 0].min(), map_points[:, 0].max()
-    y_min, y_max = map_points[:, 1].min(), map_points[:, 1].max()
-    z_min, z_max = map_points[:, 2].min(), map_points[:, 2].max()
+    map_points = load_xyz_f32(args.map)
+    x_min, x_max = float(map_points[:, 0].min()), float(map_points[:, 0].max())
+    y_min, y_max = float(map_points[:, 1].min()), float(map_points[:, 1].max())
+    z_min, z_max = float(map_points[:, 2].min()), float(map_points[:, 2].max())
     length, width = x_max - x_min, y_max - y_min
     # match_scan_to_map assumes map origin (0, 0); shift points so the map's min corner sits there
-    map_points = map_points - np.array([x_min, y_min, 0.0])
+    map_points = map_points - np.array([x_min, y_min, 0.0], dtype=np.float32)
 
     slice_bands, slice_weights = build_slice_bands(z_min, z_max)
     # cap the 70 m lidar range so small maps still leave room for the correlation search (see match_scan_to_map)

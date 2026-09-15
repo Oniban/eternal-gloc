@@ -138,3 +138,33 @@ argmax); disambiguate them with (a) a fine-resolution ceiling-only re-match
 (0.05 m) and/or (b) normal-aware GICP; if the top-2 remain near-tied, submit
 both with margin-derived weights (a 50/50 hedge cuts `000014`'s loss
 0.70 → 0.35, +0.87 score, even without resolving the alias).
+
+---
+
+## 7. The map-load transient — not the point arrays — dominates peak RSS
+
+**Problem.** The prior map is a 202 MB binary PCD (8.8 M points, six
+float32 fields). `o3d.io.read_point_cloud` builds Open3D's own point and
+normal containers before returning, peaking at **~1.10 GB RSS** in a fresh
+process (`.astype(np.float32)` after the fact changes nothing — the spike is
+already spent). With `--workers 3` every spawned worker pays it again, so
+system memory scales with worker count even though the file is only 202 MB.
+Float64→float32 on the arrays is correct but secondary: it only shrinks the
+steady-state footprint, not this transient.
+
+**Why it matters.** Peak RSS, not throughput, is what OOMs a larger eval set
+or a bigger map at scale. A memmap-based loader drops the fresh-process load
+peak **1102 MB → 328 MB (−70%)**, is **~12× faster** (0.26 s vs 3.15 s),
+returns bit-identical xyz, and lets all workers share one page-cached
+mapping instead of each holding a private 211 MB copy.
+
+**Implementation.**
+1. `baselines/common/pcd.py: load_xyz_f32` — parse the PCD header, then
+   `np.memmap` the binary payload with a structured dtype and copy the x/y/z
+   fields into a contiguous `(N, 3)` float32 array. Falls back to Open3D for
+   ascii/unknown layouts.
+2. In `run.py` / `run_camera.py`, load the map through it and shift with a
+   float32 origin (`dtype=np.float32`); drop the now-unused `o3d` map handle.
+3. Measured on the 40 dev scenarios (Ryzen 7 4700U): workers=1 peak RSS
+   **1722 → 738 MB**, workers=3 **1103 → 599 MB**; score unchanged
+   (99.807, SR@fine 1.0), max per-scenario translation delta **5.4 µm**.
