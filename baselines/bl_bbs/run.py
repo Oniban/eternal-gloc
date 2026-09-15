@@ -16,7 +16,11 @@ import open3d as o3d
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from common.bev import build_slice_bands, match_scan_to_map
-from common.icp import refine_pose, crop_map_near
+from common.ambiguity import (best_ceiling_candidate, build_ceiling_index, ceiling_alignment,
+                              scan_ceiling_points, CEILING_TAU_M, OVERRIDE_DIST_M,
+                              CEILING_CANDIDATE_MIN, CEILING_OVERRIDE_MARGIN)
+from common.icp import (adaptive_refine_pose, crop_map_near, refine_pose, ICP_CROP_LADDER_M,
+                        ICP_CROP_COND_TAU)
 from common.pcd import load_xyz_f32
 from common.orientation import dominant_normal, yaw_candidates_deg
 from common.submission_writer import SubmissionWriter, write_submission_meta, pose_matrix_from_xy_yaw
@@ -74,7 +78,10 @@ def _pruned_yaws(scan: np.ndarray, map_orientation):
 
 def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width: float,
                   slice_bands, slice_weights, query_half_extent_m: float,
-                  map_orientation=None, return_pruned: bool = False):
+                  map_orientation=None, return_pruned: bool = False,
+                  adaptive_crop: bool = True, conditioning_tau: float = ICP_CROP_COND_TAU,
+                  ceiling_tree=None, ceil_lo: float = None, ambiguity: bool = True,
+                  icp_info: dict = None):
     lidar_path = os.path.join(scenario_dir, "lidar.pcd")
     scan = np.asarray(o3d.io.read_point_cloud(lidar_path).points).astype(np.float32)
 
@@ -87,11 +94,44 @@ def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width
         yaw_candidates_deg=yaw_candidates,
     )
 
-    local_map = crop_map_near(map_points, x, y, ICP_CROP_RADIUS_M)
-    if local_map.shape[0] > 100:
-        x, y, yaw, fitness = refine_pose(scan, local_map, x, y, yaw, init_z=SENSOR_HEIGHT_M)
+    # Ceiling-alignment re-rank: the binary 0.25 m BEV cannot separate adjacent rack rows or a
+    # 90/180-deg flip, but the scan's ceiling points align tightly with the map's ceiling only at
+    # the true pose. Only override the incumbent when the re-ranked candidate is far away AND
+    # scores decisively higher on this independent 3D signal.
+    info = {} if icp_info is None else icp_info
+    info["ambiguity_override"] = False
+    if ambiguity and ceiling_tree is not None and ceil_lo is not None:
+        scan_ceil = scan_ceiling_points(scan, ceil_lo)
+        cand = best_ceiling_candidate(
+            scan, map_points, length, width, slice_bands, slice_weights, query_half_extent_m,
+            scan_ceil, ceiling_tree, tau=CEILING_TAU_M, yaw_candidates_deg=yaw_candidates)
+        if (cand is not None and cand[3] >= CEILING_CANDIDATE_MIN
+                and np.hypot(cand[0] - x, cand[1] - y) > OVERRIDE_DIST_M):
+            # The candidate is a *local* peak; re-running the global search at its yaw would just
+            # re-select the alias. Take its pose as-is -- it is a coarse (0.25 m grid) answer and
+            # the ICP step below refines it -- once it clearly beats the incumbent on the tight
+            # signal. The margin stops a symmetric alias from stealing an already-good answer.
+            incumbent_align = ceiling_alignment(scan_ceil, ceiling_tree, x, y, yaw, CEILING_TAU_M)
+            if cand[3] > incumbent_align + CEILING_OVERRIDE_MARGIN:
+                x, y, yaw = float(cand[0]), float(cand[1]), float(cand[2])
+                info["ambiguity_override"] = True
+
+    # The adaptive path grows the crop until its normals constrain horizontal translation; the
+    # fixed path is the shipped 10 m crop, kept for A/B and as the fallback.
+    if adaptive_crop:
+        x, y, yaw, fitness, radius, cond = adaptive_refine_pose(
+            scan, map_points, x, y, yaw, init_z=SENSOR_HEIGHT_M,
+            crop_ladder=ICP_CROP_LADDER_M, conditioning_tau=conditioning_tau)
     else:
-        fitness = 0.0
+        local_map = crop_map_near(map_points, x, y, ICP_CROP_RADIUS_M)
+        radius, cond = None, None
+        if local_map.shape[0] > 100:
+            x, y, yaw, fitness = refine_pose(scan, local_map, x, y, yaw, init_z=SENSOR_HEIGHT_M)
+            radius = ICP_CROP_RADIUS_M
+        else:
+            fitness = 0.0
+    info["icp_crop_radius_m"] = radius
+    info["icp_conditioning"] = cond
 
     if return_pruned:
         return x, y, yaw, score, fitness, per_slice, yaw_candidates is not None
@@ -113,22 +153,32 @@ _CTX = {}
 
 
 def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weights,
-                  query_half_extent_m, scenarios, map_orientation):
+                  query_half_extent_m, scenarios, map_orientation, adaptive_crop, conditioning_tau,
+                  ambiguity):
     map_points = load_xyz_f32(map_path)
+    shifted = map_points - np.array([x_min, y_min, 0.0], dtype=np.float32)
+    ceil_lo = float(slice_bands[-1][0])
+    ceiling_tree = build_ceiling_index(shifted, ceil_lo) if ambiguity else None
     _CTX.update(scenarios=scenarios,
-                map_points=map_points - np.array([x_min, y_min, 0.0], dtype=np.float32),
+                map_points=shifted,
                 length=length, width=width, slice_bands=slice_bands,
                 slice_weights=slice_weights, query_half_extent_m=query_half_extent_m,
-                map_orientation=map_orientation)
+                map_orientation=map_orientation, adaptive_crop=adaptive_crop,
+                conditioning_tau=conditioning_tau, ceiling_tree=ceiling_tree, ceil_lo=ceil_lo,
+                ambiguity=ambiguity)
 
 
 def _run_one(scenario_id: str):
     t0 = time.time()
+    icp_info = {}
     result = run_scenario(
         os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"],
         _CTX["length"], _CTX["width"], _CTX["slice_bands"], _CTX["slice_weights"],
-        _CTX["query_half_extent_m"], _CTX["map_orientation"], return_pruned=True)
-    return (scenario_id, *result, time.time() - t0)
+        _CTX["query_half_extent_m"], _CTX["map_orientation"], return_pruned=True,
+        adaptive_crop=_CTX["adaptive_crop"], conditioning_tau=_CTX["conditioning_tau"],
+        ceiling_tree=_CTX["ceiling_tree"], ceil_lo=_CTX["ceil_lo"], ambiguity=_CTX["ambiguity"],
+        icp_info=icp_info)
+    return (scenario_id, *result, time.time() - t0, icp_info)
 
 
 def main():
@@ -141,7 +191,18 @@ def main():
     parser.add_argument("--no-orient-prune", action="store_true",
                          help="disable orientation-pruned yaw search and run the full "
                               "120-hypothesis coarse sweep (the pre-pruning behaviour)")
+    parser.add_argument("--no-adaptive-crop", action="store_true",
+                         help="disable observability-adaptive ICP cropping and use the fixed "
+                              "--icp-crop-radius crop (the pre-adaptive behaviour)")
+    parser.add_argument("--icp-cond-tau", type=float, default=ICP_CROP_COND_TAU,
+                         help="horizontal-translation conditioning a crop must reach before it "
+                              "is used for ICP; lower grows the crop less eagerly")
+    parser.add_argument("--no-ambiguity", action="store_true",
+                         help="disable ceiling-alignment candidate re-ranking (the pre-ambiguity "
+                              "behaviour: bare BEV argmax)")
     args = parser.parse_args()
+    adaptive_crop = not args.no_adaptive_crop
+    ambiguity = not args.no_ambiguity
 
     map_points = load_xyz_f32(args.map)
     x_min, x_max = float(map_points[:, 0].min()), float(map_points[:, 0].max())
@@ -179,7 +240,8 @@ def main():
     workers = args.workers if args.workers > 0 else (os.cpu_count() or 1)
     workers = max(1, min(workers, len(scenario_ids)))
     init_args = (args.map, x_min, y_min, length, width, slice_bands, slice_weights,
-                 query_half_extent_m, args.scenarios, map_orientation)
+                 query_half_extent_m, args.scenarios, map_orientation, adaptive_crop,
+                 args.icp_cond_tau, ambiguity)
 
     t_start = time.time()
     if workers == 1:
@@ -192,14 +254,22 @@ def main():
         with ctx.Pool(workers, initializer=_init_worker, initargs=init_args) as pool:
             results = pool.map(_run_one, scenario_ids)
 
-    cpu_sec_total = sum(r[-1] for r in results)
-    n_pruned = sum(1 for r in results if r[-2])
-    for scenario_id, x, y, yaw, score, fitness, per_slice, pruned, elapsed in results:
+    cpu_sec_total = sum(r[-2] for r in results)
+    n_pruned = sum(1 for r in results if r[-3])
+    radii = [r[-1].get("icp_crop_radius_m") for r in results
+             if r[-1].get("icp_crop_radius_m") is not None]
+    n_expanded = sum(1 for r in radii if r > ICP_CROP_LADDER_M[0])
+    n_override = sum(1 for r in results if r[-1].get("ambiguity_override"))
+    for scenario_id, x, y, yaw, score, fitness, per_slice, pruned, elapsed, icp_info in results:
         # answers are in the ORIGINAL map frame (undo the shift above)
         T = pose_matrix_from_xy_yaw(x + x_min, y + y_min, yaw, z=SENSOR_HEIGHT_M)
         writer.add(scenario_id, T, weight=1.0, k=0)
+        r_used = icp_info.get("icp_crop_radius_m")
+        r_str = "adaptive" if adaptive_crop else "fixed"
         print(f"{scenario_id}: pose=({x + x_min:.2f}, {y + y_min:.2f}, yaw={np.degrees(yaw):.1f}deg) "
-              f"score={score:.1f} icp_fitness={fitness:.2f} slices={[f'{s:.1f}' for s in per_slice]} "
+              f"score={score:.1f} icp_fitness={fitness:.2f} crop={r_used}m [{r_str}] "
+              f"{'reranked ' if icp_info.get('ambiguity_override') else ''}"
+              f"slices={[f'{s:.1f}' for s in per_slice]} "
               f"{'pruned' if pruned else 'full-sweep'} ({elapsed:.1f}s)")
 
     writer.write()
@@ -207,7 +277,16 @@ def main():
         args.out + ".meta.json", method_name="bl_bbs", runtime_sec_total=time.time() - t_start,
         params={"resolution_m": RESOLUTION_M, "yaw_step_deg": YAW_STEP_DEG,
                 "fine_yaw_step_deg": FINE_YAW_STEP_DEG, "fine_yaw_win_deg": FINE_YAW_WIN_DEG,
-                "icp_crop_radius_m": ICP_CROP_RADIUS_M, "slice_weights": slice_weights,
+                "icp_crop_radius_m": ICP_CROP_RADIUS_M,
+                "icp_adaptive_crop": adaptive_crop,
+                "icp_crop_ladder_m": list(ICP_CROP_LADDER_M),
+                "icp_cond_tau": args.icp_cond_tau,
+                "icp_crop_radius_used": {"min": min(radii) if radii else None,
+                                          "max": max(radii) if radii else None,
+                                          "expanded": n_expanded},
+                "slice_weights": slice_weights,
+                "ambiguity_rerank": ambiguity,
+                "ambiguity_overrides": n_override,
                 "orient_prune": map_orientation is not None,
                 "orient_pruned_scenarios": n_pruned,
                 "orient_map_subsample_cap": ORIENT_MAP_SUBSAMPLE_CAP,

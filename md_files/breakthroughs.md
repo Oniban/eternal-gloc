@@ -165,6 +165,107 @@ mapping instead of each holding a private 211 MB copy.
    ascii/unknown layouts.
 2. In `run.py` / `run_camera.py`, load the map through it and shift with a
    float32 origin (`dtype=np.float32`); drop the now-unused `o3d` map handle.
-3. Measured on the 40 dev scenarios (Ryzen 7 4700U): workers=1 peak RSS
-   **1722 → 738 MB**, workers=3 **1103 → 599 MB**; score unchanged
-   (99.807, SR@fine 1.0), max per-scenario translation delta **5.4 µm**.
+  3. Measured on the 40 dev scenarios (Ryzen 7 4700U): workers=1 peak RSS
+     **1722 → 738 MB**, workers=3 **1103 → 599 MB**; score unchanged
+     (99.807, SR@fine 1.0), max per-scenario translation delta **5.4 µm**.
+
+---
+
+## 8. Observability-adaptive ICP crop: implemented, tested, but inert on dev (honest negative)
+
+**Problem.** `ICP_CROP_RADIUS_M = 10.0` was chosen from a dev sweep (score is
+monotone 5 m → 40 m, 99.510 → 99.857, at ≈ r² cost). A fixed constant is the
+overfit hazard; the hypothesis was that the crop should grow only when its
+geometry fails to constrain the fit.
+
+**Implementation.** `baselines/common/icp.py` now has `adaptive_refine_pose`,
+which walks a radius ladder `(10, 15, 20, 25) m`, estimates the crop's normals
+once, and advances only while a scale-free **horizontal-translation
+conditioning** `lambda_min/lambda_max` of `G = sum n_xy n_xy^T` is below
+`ICP_CROP_COND_TAU = 0.05`. `run.py` gained `--no-adaptive-crop` and
+`--icp-cond-tau`; the chosen radius per scenario is logged in `meta.json`.
+`tools/diag_crop_conditioning.py` reports the conditioning of every dev crop at
+every ladder radius, and `baselines/common/test_icp.py` (8 tests) pins the
+degenerate-vs-structured behaviour on synthetic plane/wall geometry.
+
+**Measured finding — the metric does not do what was hoped.**
+1. Across all 40 dev scenarios the 10 m crop's conditioning is **0.172–0.471**
+   (mean ~0.31): a warehouse crop always contains racks/walls at more than one
+   orientation. The 0.05 gate therefore **never fires** — adaptive output is
+   byte-identical to fixed-10 m (0/40 poses differ), score 99.807 both ways.
+2. The known 5 m failure (`000036`, ICP slides 0.175 m) is **not** an
+   orientation-deficiency: its 5 m crop conditioning is 0.313, *higher* than at
+   10 m (0.190). It is a **coarse-init convergence** problem, which a static
+   normal-conditioning measure cannot see. Confirmed by prototyping: ICP seeded
+   at the ground-truth pose gives 0.0045 m even at 5 m, so the slide only happens
+   from the coarse start.
+3. Wide crops with a fixed **point budget** (voxel-downsampled 20/40 m) were
+   tested as a cost-neutral way to get the wide-baseline benefit; they are
+   **less** accurate (e.g. `000000` e_t 0.0020 → 0.0067 at 20 m voxel 0.15),
+   because point density, not only angular diversity, drives point-to-plane
+   precision.
+
+**Consequence.** The adaptive machinery is kept as conservative insurance: it
+only ever expands *from* 10 m (larger was never worse on dev) and only for a
+crop that is essentially one flat surface, which does not occur in this
+rack-filled warehouse. It changes nothing on dev and adds no risk there; its
+value on unseen open-floor geometry is plausible but unproven. The shipped
+refinement remains the fixed 10 m crop.
+
+**`run_camera.py` cost (measured, dev, workers 3).** With the camera tie-breaker
+inert on all 40 scenarios (every margin ≥ 2%, all output 1 hypothesis), the
+multi-hypothesis path still costs **114.2 s / 2.85 s per scenario vs 84.6 s /
+2.11 s** for `run.py` — **+35% wall, +~37% CPU-seconds** — and the second
+(unshifted) map copy raises parent peak RSS from **634 MB → 752 MB**
+(`meta.json`'s own `peak_rss_mb` reads 598 → 613 MB). This is the price of
+top-K + two ICP refinements + `original_map` before the camera is ever
+consulted.
+
+
+---
+
+## 9. Ceiling-alignment candidate re-ranking — the dev score was not the real score
+
+**Problem.** A 300-scenario set generated from the prior map at arbitrary poses
+(`latest_scenarios`, exact GT) scores **90.49 / SR@fine 0.893** with the shipped
+pipeline, not 99.81. The 32 failures are not refinement error:
+- **20 aisle aliases** — yaw correct, pose displaced purely along the aisle in
+  **~5 m rack-row pitches** (3.8, 5.1 x14, 7.8, 10.2, 11.4, 15.3 m);
+- **12 yaw flips** — 90 or 180 deg off.
+A full 120-yaw sweep fixes only **2/32**, so these are genuine geometric
+aliases, not an orientation-pruning artifact. The 40 dev poses simply never hit
+them: dev was optimistic by ~9 points.
+
+**Root cause.** The coarse search unions all heights into a **binary 0.25 m
+grid**. Two rack rows 5 m apart (`d`), or a pose and its 180-deg counterpart,
+produce nearly the same union, so the BEV argmax is a coin flip. The ceiling
+(trusses/lamps/HVAC/skylights) is far less repetitive, but its 3D detail is
+exactly what the binary union discards.
+
+**Method (`baselines/common/ambiguity.py`).** Build a KD-tree of the map's
+ceiling points (top height band, voxel-downsampled to 0.1 m, once per worker).
+Score a candidate pose by the fraction of the scan's ceiling points landing
+within **0.25 m** of a map ceiling point — a scan-to-map consistency measure,
+not a learned/hand-tuned rule. On the 32 failures this ranks the true candidate
+**#1 in 24/26** cases where it is among the deep coarse peaks (per-yaw 25,
+top 80), vs **2/26** for the coarse score. A candidate is accepted only when its
+alignment clears 0.90 **and** beats the incumbent by >= 0.05; the ICP step then
+refines it. `run.py --no-ambiguity` restores the old behaviour; overrides are
+logged in `meta.json`.
+
+**Measured (300 generated scenarios, `--workers 4`).**
+| branch | score | SR@fine | s/scenario | RSS |
+|---|---|---|---|---|
+| `ansh-tries-ansh+pranay` (no re-rank) | 90.49 | 0.893 | 1.46 | 598 MB |
+| `pranay-ansh-tech` + ceiling re-rank | **94.36** | **0.943** | 2.16 | 598 MB |
+
+21 scenarios fixed, 6 regressed, 17 still fail (all of them camera-shaped —
+see below). Cost ~ +0.7 s/scenario for the re-rank (deep peak extraction + KD
+queries), no RSS change.
+
+**Why some still fail / camera.** The remaining 17 are cases where (a) the true
+pose is not even a deep coarse peak (`000040`, `000178`, `000298`), or (b) the
+ceiling itself repeats at the flipped/aliased pose so the LiDAR-only signal
+prefers the wrong one. Both are what the camera's floor markings and signage are
+for. But every `camera.png` in this generated set is **pure black** (std 0), so
+the camera path cannot be evaluated on it — a non-black camera set is required.
