@@ -95,8 +95,12 @@ def run_scenario(scenario_dir, map_points, original_map, x_min, y_min, length, w
 
     yaw_candidates = _pruned_yaws(scan, map_orientation)
 
+    # Same frame conversion as bl_bbs/run.py: the slice bands come from the map's z-extent but
+    # the returns are in the sensor's frame (floor at ~-1 m), so the query must be lifted into
+    # the map frame or every return lands a band too low. ICP below still gets the raw scan.
     topk = match_scan_to_map_topk(
-        scan, map_points, length, width, slice_bands, slice_weights,
+        scan + np.array([0.0, 0.0, SENSOR_HEIGHT_M], dtype=np.float32),
+        map_points, length, width, slice_bands, slice_weights,
         resolution=RESOLUTION_M, yaw_step_deg=YAW_STEP_DEG, query_half_extent_m=query_half_extent_m,
         fine_yaw_step_deg=FINE_YAW_STEP_DEG, fine_yaw_win_deg=FINE_YAW_WIN_DEG, top_k=TOP_K,
         yaw_candidates_deg=yaw_candidates)

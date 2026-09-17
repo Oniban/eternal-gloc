@@ -33,6 +33,23 @@ YAW_STEP_DEG = 3.0
 # to move) and keep whichever of the two passes scores higher. 0.0 disables the fine pass.
 FINE_YAW_STEP_DEG = 0.5
 FINE_YAW_WIN_DEG = 4.5
+# The winning placement is a lattice point, so it can be up to half a 0.25 m cell from the true
+# pose. Re-score the top two distinct peaks of the winning yaw at 0.1 m within +-0.2 m and keep
+# the sharper one before ICP. This is a translation-only counterpart to the fine-yaw pass; the
+# extra cost is a few rasterizations and dot products, no second FFT. None disables it.
+REFINE_STEP_M = 0.1
+REFINE_RADIUS_M = 0.2
+REFINE_TOP_K = 2
+# 3D ceiling re-rank: the binary BEV unions all heights, so adjacent rack rows and 90/180-deg
+# flips score almost identically. The ceiling (trusses/lamps/HVAC) is the least repetitive
+# structure in the map, so re-ranking the top distinct BEV peaks by how tightly the scan's
+# ceiling points land on the map's separates them. The re-rank is expensive (a second top-K
+# pass + KD-tree queries), so it only runs when the incumbent's own ceiling alignment is weak:
+# at the true pose that alignment is high, at an aliased bay it is lower (the 7 residual
+# failures sit at 0.69-0.89, true poses above 0.95). Recalibrated 0.98 -> 0.93 -> 0.90 on the
+# 300-scenario split: 0.93 fired on a *correct* pose whose alias aligned better (000046,
+# incumbent 0.903), so the gate now sits above the genuine failures' max (0.893) and below it.
+CEILING_INCUMBENT_GATE = 0.90
 # 5 m was too small a context window for ICP to constrain the fit. Point-to-plane ICP is only
 # pinned where surface normals span several orientations, and a 5 m disc around a warehouse
 # pose is mostly one flat floor, so the solution slides (scenario 000036 lands 0.175 m / 2.4 deg
@@ -78,7 +95,8 @@ def _pruned_yaws(scan: np.ndarray, map_orientation):
 
 def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width: float,
                   slice_bands, slice_weights, query_half_extent_m: float,
-                  map_orientation=None, return_pruned: bool = False,
+                  map_orientation=None, refine_step_m: float = REFINE_STEP_M,
+                  return_pruned: bool = False,
                   adaptive_crop: bool = True, conditioning_tau: float = ICP_CROP_COND_TAU,
                   ceiling_tree=None, ceil_lo: float = None, ambiguity: bool = True,
                   icp_info: dict = None):
@@ -87,32 +105,43 @@ def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width
 
     yaw_candidates = _pruned_yaws(scan, map_orientation)
 
+    # The slice bands are built from the MAP's z-extent (map frame), but lidar returns are in the
+    # sensor's own frame (sensor at z=0, floor at ~-1 m). Feed the BEV match a map-frame copy so
+    # each return lands in its true height band; ICP below keeps the raw scan and its
+    # SENSOR_HEIGHT_M init, and the yaw estimate above is z-invariant.
+    scan_map_frame = scan + np.array([0.0, 0.0, SENSOR_HEIGHT_M], dtype=np.float32)
+
     x, y, yaw, score, per_slice = match_scan_to_map(
-        scan, map_points, length, width, slice_bands, slice_weights,
+        scan_map_frame, map_points, length, width, slice_bands, slice_weights,
         resolution=RESOLUTION_M, yaw_step_deg=YAW_STEP_DEG, query_half_extent_m=query_half_extent_m,
         fine_yaw_step_deg=FINE_YAW_STEP_DEG, fine_yaw_win_deg=FINE_YAW_WIN_DEG,
         yaw_candidates_deg=yaw_candidates,
+        refine_step_m=refine_step_m, refine_radius_m=REFINE_RADIUS_M, refine_top_k=REFINE_TOP_K,
     )
 
-    # Ceiling-alignment re-rank: the binary 0.25 m BEV cannot separate adjacent rack rows or a
-    # 90/180-deg flip, but the scan's ceiling points align tightly with the map's ceiling only at
-    # the true pose. Only override the incumbent when the re-ranked candidate is far away AND
-    # scores decisively higher on this independent 3D signal.
+    # 3D ceiling re-rank (see CEILING_INCUMBENT_GATE). The incumbent is already sub-cell refined;
+    # an overridden candidate is a coarse 0.25 m placement and the ICP below refines it. The
+    # candidate search bands the scan, so it gets the map-frame copy; the alignment signal lifts
+    # raw scan z itself.
     info = {} if icp_info is None else icp_info
     info["ambiguity_override"] = False
+    info["incumbent_ceiling_align"] = None
     if ambiguity and ceiling_tree is not None and ceil_lo is not None:
         scan_ceil = scan_ceiling_points(scan, ceil_lo)
-        cand = best_ceiling_candidate(
-            scan, map_points, length, width, slice_bands, slice_weights, query_half_extent_m,
-            scan_ceil, ceiling_tree, tau=CEILING_TAU_M, yaw_candidates_deg=yaw_candidates)
-        if (cand is not None and cand[3] >= CEILING_CANDIDATE_MIN
-                and np.hypot(cand[0] - x, cand[1] - y) > OVERRIDE_DIST_M):
+        incumbent_align = ceiling_alignment(scan_ceil, ceiling_tree, x, y, yaw, CEILING_TAU_M)
+        info["incumbent_ceiling_align"] = incumbent_align
+        if incumbent_align < CEILING_INCUMBENT_GATE:
+            cand = best_ceiling_candidate(
+                scan_map_frame, map_points, length, width, slice_bands, slice_weights,
+                query_half_extent_m, scan_ceil, ceiling_tree, tau=CEILING_TAU_M,
+                yaw_candidates_deg=yaw_candidates)
             # The candidate is a *local* peak; re-running the global search at its yaw would just
             # re-select the alias. Take its pose as-is -- it is a coarse (0.25 m grid) answer and
             # the ICP step below refines it -- once it clearly beats the incumbent on the tight
             # signal. The margin stops a symmetric alias from stealing an already-good answer.
-            incumbent_align = ceiling_alignment(scan_ceil, ceiling_tree, x, y, yaw, CEILING_TAU_M)
-            if cand[3] > incumbent_align + CEILING_OVERRIDE_MARGIN:
+            if (cand is not None and cand[3] >= CEILING_CANDIDATE_MIN
+                    and np.hypot(cand[0] - x, cand[1] - y) > OVERRIDE_DIST_M
+                    and cand[3] > incumbent_align + CEILING_OVERRIDE_MARGIN):
                 x, y, yaw = float(cand[0]), float(cand[1]), float(cand[2])
                 info["ambiguity_override"] = True
 
@@ -153,8 +182,8 @@ _CTX = {}
 
 
 def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weights,
-                  query_half_extent_m, scenarios, map_orientation, adaptive_crop, conditioning_tau,
-                  ambiguity):
+                  query_half_extent_m, scenarios, map_orientation, refine_step_m, adaptive_crop,
+                  conditioning_tau, ambiguity):
     map_points = load_xyz_f32(map_path)
     shifted = map_points - np.array([x_min, y_min, 0.0], dtype=np.float32)
     ceil_lo = float(slice_bands[-1][0])
@@ -163,9 +192,9 @@ def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weigh
                 map_points=shifted,
                 length=length, width=width, slice_bands=slice_bands,
                 slice_weights=slice_weights, query_half_extent_m=query_half_extent_m,
-                map_orientation=map_orientation, adaptive_crop=adaptive_crop,
-                conditioning_tau=conditioning_tau, ceiling_tree=ceiling_tree, ceil_lo=ceil_lo,
-                ambiguity=ambiguity)
+                map_orientation=map_orientation, refine_step_m=refine_step_m,
+                adaptive_crop=adaptive_crop, conditioning_tau=conditioning_tau,
+                ceiling_tree=ceiling_tree, ceil_lo=ceil_lo, ambiguity=ambiguity)
 
 
 def _run_one(scenario_id: str):
@@ -174,7 +203,8 @@ def _run_one(scenario_id: str):
     result = run_scenario(
         os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"],
         _CTX["length"], _CTX["width"], _CTX["slice_bands"], _CTX["slice_weights"],
-        _CTX["query_half_extent_m"], _CTX["map_orientation"], return_pruned=True,
+        _CTX["query_half_extent_m"], _CTX["map_orientation"],
+        refine_step_m=_CTX["refine_step_m"], return_pruned=True,
         adaptive_crop=_CTX["adaptive_crop"], conditioning_tau=_CTX["conditioning_tau"],
         ceiling_tree=_CTX["ceiling_tree"], ceil_lo=_CTX["ceil_lo"], ambiguity=_CTX["ambiguity"],
         icp_info=icp_info)
@@ -191,6 +221,9 @@ def main():
     parser.add_argument("--no-orient-prune", action="store_true",
                          help="disable orientation-pruned yaw search and run the full "
                               "120-hypothesis coarse sweep (the pre-pruning behaviour)")
+    parser.add_argument("--no-refine", action="store_true",
+                         help="disable the sub-cell (0.1 m) translation refinement of the top-2 "
+                              "BEV peaks (the pre-refinement behaviour: 0.25 m lattice answer)")
     parser.add_argument("--no-adaptive-crop", action="store_true",
                          help="disable observability-adaptive ICP cropping and use the fixed "
                               "--icp-crop-radius crop (the pre-adaptive behaviour)")
@@ -201,6 +234,7 @@ def main():
                          help="disable ceiling-alignment candidate re-ranking (the pre-ambiguity "
                               "behaviour: bare BEV argmax)")
     args = parser.parse_args()
+    refine_step_m = None if args.no_refine else REFINE_STEP_M
     adaptive_crop = not args.no_adaptive_crop
     ambiguity = not args.no_ambiguity
 
@@ -240,8 +274,8 @@ def main():
     workers = args.workers if args.workers > 0 else (os.cpu_count() or 1)
     workers = max(1, min(workers, len(scenario_ids)))
     init_args = (args.map, x_min, y_min, length, width, slice_bands, slice_weights,
-                 query_half_extent_m, args.scenarios, map_orientation, adaptive_crop,
-                 args.icp_cond_tau, ambiguity)
+                 query_half_extent_m, args.scenarios, map_orientation, refine_step_m,
+                 adaptive_crop, args.icp_cond_tau, ambiguity)
 
     t_start = time.time()
     if workers == 1:
@@ -277,6 +311,9 @@ def main():
         args.out + ".meta.json", method_name="bl_bbs", runtime_sec_total=time.time() - t_start,
         params={"resolution_m": RESOLUTION_M, "yaw_step_deg": YAW_STEP_DEG,
                 "fine_yaw_step_deg": FINE_YAW_STEP_DEG, "fine_yaw_win_deg": FINE_YAW_WIN_DEG,
+                "refine_step_m": refine_step_m, "refine_radius_m": REFINE_RADIUS_M,
+                "refine_top_k": REFINE_TOP_K,
+                "ceiling_incumbent_gate": CEILING_INCUMBENT_GATE,
                 "icp_crop_radius_m": ICP_CROP_RADIUS_M,
                 "icp_adaptive_crop": adaptive_crop,
                 "icp_crop_ladder_m": list(ICP_CROP_LADDER_M),

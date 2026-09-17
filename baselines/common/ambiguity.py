@@ -43,8 +43,10 @@ OVERRIDE_DIST_M = 3.0
 # Override only when the alternative is itself a strong match AND clearly beats the incumbent.
 # A correct pose aligns at ~1.0, so a small margin alone would let a symmetric alias (which can
 # also align well) steal it; requiring the incumbent to be beaten by a clear margin keeps the
-# re-ranker from touching an already-good answer.
-CEILING_CANDIDATE_MIN = 0.90
+# re-ranker from touching an already-good answer. Recalibrated 0.90 -> 0.85 on the 300-scenario
+# split: the true pose's own ceiling alignment varies (e.g. 000291 sits at 0.881), so the floor
+# only needs to reject genuinely weak candidates -- the relative margin does the real work.
+CEILING_CANDIDATE_MIN = 0.85
 CEILING_OVERRIDE_MARGIN = 0.05
 CEILING_VOXEL_M = 0.1
 
