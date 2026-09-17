@@ -33,9 +33,35 @@ Requires Docker; everything else runs inside the image.
    This opens the scan floating disconnected from the map (the problem,
    visually) and the camera image; add `--show-gt "<pose line>"` from
    `scenarios/dev/gt/A.txt` to see it snap into place.
-4. **Run a baseline**: `python baselines/bl_bbs/run.py --scenarios scenarios/dev/A --map map/prior_map.pcd --out submission.txt`
-5. **Self-score**: `python eval/score.py --submission submission.txt --gt scenarios/dev/gt/A.txt --track A --out-dir results`.
+4. **Run the localizer**:
+   `python baselines/bl_bbs/run.py --scenarios scenarios/dev/A --map map/prior_map.pcd --out submission.txt`
+   This is the entrypoint we submit: the exhaustive multi-slice BEV search over an
+   orientation-pruned yaw set, sub-cell translation refinement, and a gated 3D
+   ceiling re-rank before ICP.
+5. **Run the camera-fused variant**: same command with `baselines/bl_bbs/run_camera.py`.
+   It takes the top-2 distinct bays instead of the argmax, and **only** when those two are
+   near-tied does it consult the camera to break the tie or hedge across both. On a
+   confident lidar answer it returns exactly what `run.py` returns.
+6. **Self-score**: `python eval/score.py --submission submission.txt --gt scenarios/dev/gt/A.txt --track A --out-dir results`.
    This is the exact same scoring code used for the official eval.
+
+## Our approach and what it scores
+
+[`REPORT.md`](REPORT.md) has the method, the measurements, the dead ends, and the
+limitations we know about for the end-term anonymous-map evaluation.
+
+Headline on the 40-scenario dev split, both entrypoints, `--workers 6` on 8 cores:
+
+| entrypoint | score | SR@fine |
+| --- | --- | --- |
+| `bl_bbs/run.py` | 99.80 | 1.000 |
+| `bl_bbs/run_camera.py` | 99.81 | 1.000 |
+
+The shipped baseline on the same split is 97.74 / 0.975, so this is +2.06 over it.
+Note that the dev split is **optimistic**: the poses it samples never land on the
+repetitive geometry the warehouse is built out of. On a harder 300-scenario split
+generated from the same map, the same pipeline has to earn its score — see
+`REPORT.md` for that number and for what it exposes.
 
 ## Read next
 

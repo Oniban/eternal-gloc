@@ -1,0 +1,29 @@
+# Neither stage COPYs from the build context, so nothing here ever enters the image.
+# This exists for the build *context*: README and ci/smoke_test.sh both pass the repo
+# root as `.`, and the working tree carries ~2 GB of local data plus a .venv. Trimming
+# the context keeps builds fast and stops a stray `COPY . .` from baking in 200 MB of
+# point clouds.
+
+# fetched data (203 MB map, 203 MB expanded dev split) -- mounted at run time
+map/
+latest_scenarios/
+
+# local virtualenv and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# experiment output
+results/
+results_*/
+reports/
+sessions/
+testing/
+
+# development notes and the challenge brief (bind-mounted, not built)
+md_files/
+*.pdf
+*.tex
+images/

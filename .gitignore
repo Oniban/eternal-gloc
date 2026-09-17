@@ -37,3 +37,10 @@ map/
 /sessions
 /latest_scenarios
 
+# Development notes and experiment output. Pruned from this branch; the full history,
+# including every file below, is preserved on pranay-ansh-tech.
+md_files/
+/reports
+/results_w3
+/results_300
+
