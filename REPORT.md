@@ -152,6 +152,14 @@ Most of our effort went into things that did not work. These are the ones with e
   do not claim it as a gain. It is inert on dev either way: no dev pair falls below the 2%
   tie gate, in fact none falls below 5%.
 
+  Reproduce with `python tools/diag_camera_pairs.py --scenarios scenarios/dev/A --map
+  map/prior_map.pcd --gt scenarios/dev/gt/A.txt --workers 6`. It is the check that settled
+  this: it asks each scorer to pick the correct bay out of LiDAR's top-2, which is what a
+  tie-breaker actually has to do, rather than how it ranks 40 candidates — an earlier
+  diagnostic measured the latter and its number was read as evidence of harm. It also shows
+  that the depth and dense-render scorers we tried were no better than the shipped one, which
+  is why neither is in this branch.
+
 ---
 
 ## 5. Scaling to substantially larger maps
