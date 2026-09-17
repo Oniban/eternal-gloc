@@ -85,7 +85,11 @@ def camera_edge_score(original_map, x_world, y_world, yaw, z, T_base_camera, K, 
         return 0.0
     u, v, d = remove_occluded(u, v, d, width, height)
     proj_edges = projected_edge_map(u, v, width, height)
-    return score_edge_agreement(proj_edges, image_edges)
+    # One-sided: the map cannot predict camera-only edges (signs, posters, paint), and the
+    # symmetric score charges the true pose for every one of them, so it can invert the
+    # ranking. Measured on dev's top-2 pairs this is the best of the four scorers tried
+    # (tools/diag_camera_pairs.py), though the margin is within noise at that sample size.
+    return score_edge_agreement(proj_edges, image_edges, symmetric=False)
 
 
 def run_scenario(scenario_dir, map_points, original_map, x_min, y_min, length, width,
