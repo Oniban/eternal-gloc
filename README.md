@@ -1,8 +1,8 @@
 # Eternal GLoc Challenge — Run and Score the Solution
 
 This README is the full operating procedure for the submitted solution. It runs the
-**LiDAR pipeline on `final-branch`** inside the repository's own Dockerfile. No local Python
-installation and no GPU are needed; the only prerequisites are Git and Docker.
+**LiDAR pipeline on the default `master` branch** inside the repository's own Dockerfile. No
+local Python installation and no GPU are needed; the only prerequisites are Git and Docker.
 
 Solution entrypoint (what the evaluator runs to produce the submission):
 
@@ -95,7 +95,7 @@ Run these commands from any folder where you want to keep the project. They work
 PowerShell, Bash, and Zsh:
 
 ```text
-git clone --branch final-branch --single-branch https://github.com/eReh1926/eternal-gloc-challenge-ours.git
+git clone --branch master --single-branch https://github.com/eReh1926/eternal-gloc-challenge-ours.git
 cd eternal-gloc-challenge-ours
 ```
 
