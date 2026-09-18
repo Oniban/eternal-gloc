@@ -104,6 +104,13 @@ echo "== B1 bl_bbs =="
 dr python3.12 baselines/bl_bbs/run.py \
     --scenarios /fixture/scenarios --map /fixture/prior_map.pcd --out /fixture/sub_bbs.txt
 
+# Same LiDAR search as B1, but on a near-tie between the top-2 bays it consults the
+# camera and hedges. On this fixture the tie gate does not open (the blobs are
+# isotropic), so it exercises the plumbing, not the disambiguation.
+echo "== B1c bl_bbs + camera =="
+dr python3.12 baselines/bl_bbs/run_camera.py \
+    --scenarios /fixture/scenarios --map /fixture/prior_map.pcd --out /fixture/sub_cam.txt
+
 echo "== B2 bl_retrieval_gicp =="
 dr python3.12 baselines/bl_retrieval_gicp/run.py \
     --scenarios /fixture/scenarios --map /fixture/prior_map.pcd --out /fixture/sub_ret.txt
@@ -117,10 +124,11 @@ echo "== figures (parallel render, exercises eval/render_scenarios.py --jobs) ==
 dr python3.12 eval/render_scenarios.py \
     --scenarios /fixture/scenarios --map /fixture/prior_map.pcd --gt /fixture/gt.txt \
     --out /fixture/results/figures --submission bbs=/fixture/sub_bbs.txt \
+    --submission cam=/fixture/sub_cam.txt \
     --submission ret=/fixture/sub_ret.txt --submission rerank=/fixture/sub_rerank.txt
 
 echo "== score =="
-for m in bbs ret rerank; do
+for m in bbs cam ret rerank; do
     dr python3.12 eval/score.py --submission "/fixture/sub_$m.txt" --gt /fixture/gt.txt \
         --track A --split dev --method "$m" --out-dir /fixture/results
 done

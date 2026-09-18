@@ -68,16 +68,55 @@ def correlate_translation_full(query_grid: np.ndarray, map_grid: np.ndarray):
     return correlate_translation_full_precomputed(query_grid, map_f, map_shape)
 
 
+# Both transforms are fed real occupancy grids and produce a real correlation,
+# so the correlation is computed with the real FFT (rfft2/irfft2): half the
+# spectrum, half the flops, half the memory of the naive complex fft2/ifft2.
+#
+# The padded length per axis must be >= mnx+qnx-1 (the full cross-correlation
+# extent) to avoid circular wrap, but is otherwise free. numpy's FFT is fastest
+# on lengths whose prime factors are all small; a prime length such as the 709
+# this padding produced on the dev map forces pocketfft onto Bluestein's
+# algorithm, which is several times slower per transform. `_next_smooth` rounds
+# each axis up to the nearest 5-smooth length (720 in that case), which costs
+# ~nothing in cells but removes the Bluestein fallback entirely.
+_SMOOTH_PRIMES = (2, 3, 5)
+
+
+def _next_smooth(n: int) -> int:
+    """Smallest integer >= n with no prime factor above 5."""
+    cand = n
+    while True:
+        x = cand
+        for p in _SMOOTH_PRIMES:
+            while x % p == 0:
+                x //= p
+        if x == 1:
+            return cand
+        cand += 1
+
+
+def _conv_pad_shape(mnx: int, mny: int, qnx: int, qny: int):
+    """FFT transform shape for correlating a (mnx, mny) map with a (qnx, qny)
+    query: the minimal alias-free length per axis, rounded up to a 5-smooth
+    length so numpy's FFT never falls back to Bluestein's algorithm."""
+    return (_next_smooth(mnx + qnx), _next_smooth(mny + qny))
+
+
 def precompute_map_fft(map_grid: np.ndarray, qnx: int, qny: int):
     """The map's demeaned FFT, which is loop-invariant across yaw hypotheses:
     only the query rotates, the map never does. Computing it inside the yaw
     loop costs one of the three transforms per (yaw, slice) for nothing, at
     120 yaws x 5 slices that is 600 map FFTs where 5 suffice.
 
+    Uses the real FFT (grids are real) at a smooth padded shape; see the
+    module notes above _next_smooth.
+
     Returns (map_f, map_shape) for correlate_translation_full_precomputed.
     """
     mnx, mny = map_grid.shape
-    return np.fft.fft2(map_grid - map_grid.mean(), s=(mnx + qnx, mny + qny)), (mnx, mny)
+    pad = _conv_pad_shape(mnx, mny, qnx, qny)
+    map_f = np.fft.rfft2(map_grid - map_grid.mean(), s=pad)
+    return map_f, (mnx, mny)
 
 
 def correlate_translation_full_precomputed(query_grid: np.ndarray, map_f: np.ndarray, map_shape):
@@ -87,8 +126,9 @@ def correlate_translation_full_precomputed(query_grid: np.ndarray, map_f: np.nda
     """
     mnx, mny = map_shape
     qnx, qny = query_grid.shape
-    query_f = np.fft.fft2(query_grid[::-1, ::-1], s=(mnx + qnx, mny + qny))
-    corr = np.fft.ifft2(map_f * query_f).real
+    pad = _conv_pad_shape(mnx, mny, qnx, qny)
+    query_f = np.fft.rfft2(query_grid[::-1, ::-1], s=pad)
+    corr = np.fft.irfft2(map_f * query_f, s=pad)
     return corr[:mnx + qnx - 1, :mny + qny - 1], (qnx, qny)
 
 
@@ -112,10 +152,46 @@ def reference_point_scores(full_corr: np.ndarray, qnx: int, qny: int, ref_i: int
 def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
                        length: float, width: float, slice_bands, slice_weights=None,
                        resolution: float = 0.25, yaw_step_deg: float = 3.0,
-                       query_half_extent_m: float = 75.0):
+                       query_half_extent_m: float = 75.0,
+                       fine_yaw_step_deg: float = None, fine_yaw_win_deg: float = 4.5,
+                       yaw_candidates_deg: np.ndarray = None,
+                       refine_step_m: float = None, refine_radius_m: float = 0.2,
+                       refine_top_k: int = 2, return_peaks: bool = False):
     """Exhaustive SE(2) correlative match. Returns (best_x, best_y, best_yaw, best_score,
     per_slice_scores_at_best); per_slice_scores lets a caller print the "ceiling saves you"
-    breakdown."""
+    breakdown.
+
+    `return_peaks` appends the *other* refined peaks, best first, as (x, y, yaw, score). They
+    share the winner's yaw and went through the identical lattice refinement, so they are a
+    like-for-like set of rival hypotheses: a caller can score them on an independent signal (see
+    `common.ambiguity`) and override the winner without the comparison being biased by one side
+    being refined and the other not. Empty unless `refine_step_m` is set. Default False, so
+    existing callers keep the 5-tuple.
+
+    The coarse pass samples yaw on the fixed `yaw_step_deg` grid, so the true yaw can fall up
+    to half a step away from any sample (1.5 deg on the default 3 deg grid). That is enough
+    query mis-rotation for a near-identical bay a hundred metres away to out-score the true
+    one (scenario 000014). Passing a nonzero `fine_yaw_step_deg` enables a second pass that
+    re-correlates at fine yaw steps across a +-`fine_yaw_win_deg` window centred on the coarse
+    winner (translation free to move), keeping the best of the two passes. Default None keeps
+    the single coarse pass, so existing callers and baselines are unaffected.
+
+    `yaw_candidates_deg` replaces that coarse grid outright with an explicit set of yaw
+    hypotheses, in degrees. It exists so a caller that already knows where the yaw is -- see
+    `common.orientation`, which pins it to four 90-deg-spaced candidates in a Manhattan
+    building -- can skip the exhaustive sweep rather than pay for it. Default None keeps the
+    `yaw_step_deg` grid, so this is opt-in and no existing caller changes behaviour. The fine
+    pass, if enabled, still runs unchanged around whichever coarse yaw wins.
+
+    `refine_step_m` enables a post-search sub-cell translation refinement. The winner sits on
+    the `resolution` lattice, so its true position can be up to half a cell away in each axis;
+    the refinement takes the top `refine_top_k` distinct peaks of the winning yaw's combined
+    grid and re-scores each on a `refine_step_m` lattice within `+-refine_radius_m`, yaw fixed.
+    The peaks share the winning yaw, so this is exactly the "true pose is within a lattice cell
+    of a surviving peak" case: the extra search costs one rasterization per offset per peak and
+    one dot product against the map patch, no second FFT (see the block below). The
+    highest-scoring refined placement is returned, along with its per-band scores. Default None
+    keeps the plain lattice answer, so existing callers are unaffected."""
     weights = slice_weights or [1.0] * len(slice_bands)
     map_grids = [rasterize_slice(map_points, 0.0, 0.0, length, width, resolution, z_lo, z_hi).grid
                  for z_lo, z_hi in slice_bands]
@@ -124,7 +200,17 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
     if ref_px >= min(nx, ny):
         raise ValueError(f"query_half_extent_m={query_half_extent_m} doesn't fit inside the map grid")
 
-    yaws = np.arange(0.0, 2 * np.pi, np.radians(yaw_step_deg))
+    if yaw_candidates_deg is None:
+        yaws = np.arange(0.0, 2 * np.pi, np.radians(yaw_step_deg))
+    else:
+        yaws = np.radians(np.asarray(yaw_candidates_deg, dtype=np.float64))
+        # An empty or non-finite candidate set would leave `best` at -inf and hand the caller
+        # per_slice=None -- a crash several frames later in the reporting loop rather than
+        # here. Pruning is an optimisation, so it must fail loudly and locally: a caller that
+        # cannot produce candidates should pass None and take the yaw_step_deg grid instead.
+        if yaws.size == 0 or not np.all(np.isfinite(yaws)):
+            raise ValueError("yaw_candidates_deg must be non-empty and finite; "
+                             "pass None to fall back to the yaw_step_deg grid")
     best = (0.0, 0.0, 0.0, -np.inf, None)
 
     # every query grid has the same shape regardless of yaw, so each slice's
@@ -132,7 +218,10 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
     qn = max(1, int(np.ceil(2 * query_half_extent_m / resolution)))
     map_ffts = [precompute_map_fft(g, qn, qn) for g in map_grids]
 
-    for yaw in yaws:
+    def search_yaw(yaw: float):
+        """Correlate the scan rotated to one yaw over every translation; returns
+        (i, j, score, per_slice_grids, combined) of the argmax cell. `combined` is returned so
+        the optional sub-cell refinement below can extract the runner-up peak at this yaw."""
         rotated = rotate_points_2d(scan_local, yaw)
         per_slice = []
         combined = np.zeros((nx, ny), dtype=np.float32)
@@ -144,11 +233,306 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
             slice_scores = reference_point_scores(full_corr, qnx, qny, ref_px, ref_px, nx, ny)
             per_slice.append(slice_scores)
             combined += w * slice_scores
-
         i, j = np.unravel_index(np.argmax(combined), combined.shape)
-        score = float(combined[i, j])
+        return i, j, float(combined[i, j]), per_slice, combined
+
+    best_combined = None
+    for yaw in yaws:
+        i, j, score, per_slice, combined = search_yaw(yaw)
         if score > best[3]:
             best = (i * resolution, j * resolution, float(yaw), score,
                     [float(s[i, j]) for s in per_slice])
+            best_combined = combined
 
+    if fine_yaw_step_deg is not None and fine_yaw_step_deg > 0.0:
+        # coarse winner is already evaluated; sweep the window around it and skip that centre
+        c_deg = np.degrees(best[2])
+        fine_yaws = np.arange(c_deg - fine_yaw_win_deg, c_deg + fine_yaw_win_deg
+                              + fine_yaw_step_deg / 2, fine_yaw_step_deg)
+        fine_yaws = fine_yaws[np.abs(fine_yaws - c_deg) > 1e-9]
+        for yaw_deg in fine_yaws:
+            yaw = np.radians(yaw_deg)
+            i, j, score, per_slice, combined = search_yaw(yaw)
+            if score > best[3]:
+                best = (i * resolution, j * resolution, float(yaw), score,
+                        [float(s[i, j]) for s in per_slice])
+                best_combined = combined
+
+    # Sub-cell translation refinement. The winning placement is a lattice point, so the true
+    # pose can be up to half a cell away in each axis. Re-score the top few distinct peaks of
+    # the winning yaw's combined grid on a finer translation lattice, yaw fixed. Because the
+    # map grid is fixed, the demeaned occupancy patch under the query is constant across the
+    # offsets, and the score at an offset is just the shifted query dotted against that patch
+    # -- the same quantity the coarse pass computes, with no second FFT.
+    refined_peaks = []
+    if refine_step_m is not None and refine_step_m > 0.0 and best_combined is not None:
+        work = best_combined.copy()
+        peaks = []
+        for _ in range(max(1, refine_top_k)):
+            i, j = np.unravel_index(int(np.argmax(work)), work.shape)
+            if float(work[i, j]) <= 0.0:
+                break
+            peaks.append((int(i), int(j)))
+            i0, i1 = max(0, i - 8), min(nx, i + 9)   # same +-8-cell suppression as topk
+            j0, j1 = max(0, j - 8), min(ny, j + 9)
+            work[i0:i1, j0:j1] = -np.inf
+        offsets = np.arange(-refine_radius_m, refine_radius_m + refine_step_m / 2, refine_step_m)
+        rotated = rotate_points_2d(scan_local, best[2])
+        for pi, pj in peaks:
+            # demeaned occupancy patch aligned so patch[0, 0] is map cell (pi - ref_px, pj - ref_px):
+            # matches reference_point_scores' indexing, so offset 0 reproduces the coarse score
+            patches = []
+            for g in map_grids:
+                patch = np.zeros((qn, qn), dtype=np.float32)
+                i_lo, j_lo = pi - ref_px, pj - ref_px
+                si0, si1 = max(0, i_lo), min(nx, i_lo + qn)
+                sj0, sj1 = max(0, j_lo), min(ny, j_lo + qn)
+                if si1 > si0 and sj1 > sj0:
+                    patch[si0 - i_lo:si1 - i_lo, sj0 - j_lo:sj1 - j_lo] = g[si0:si1, sj0:sj1]
+                patches.append(patch - float(g.mean()))
+            peak = None
+            for dx in offsets:
+                for dy in offsets:
+                    shifted = rotated + np.array([dx, dy, 0.0], dtype=np.float32)
+                    per = []
+                    total = 0.0
+                    for (z_lo, z_hi), patch, w in zip(slice_bands, patches, weights):
+                        query_grid = rasterize_slice(
+                            shifted, -query_half_extent_m, -query_half_extent_m,
+                            length=2 * query_half_extent_m, width=2 * query_half_extent_m,
+                            resolution=resolution, z_lo=z_lo, z_hi=z_hi).grid
+                        s = float((query_grid * patch).sum())
+                        per.append(s)
+                        total += w * s
+                    if peak is None or total > peak[0]:
+                        peak = (total, pi * resolution + float(dx),
+                                pj * resolution + float(dy), per)
+            if peak is not None:
+                refined_peaks.append(peak)
+        if refined_peaks:
+            refined_peaks.sort(key=lambda r: -r[0])
+            best = (refined_peaks[0][1], refined_peaks[0][2], best[2],
+                    refined_peaks[0][0], refined_peaks[0][3])
+
+    if return_peaks:
+        # same yaw as `best`, and refined on the same lattice -> directly comparable
+        return best[0], best[1], best[2], best[3], best[4], [
+            (r[1], r[2], best[2], r[0]) for r in refined_peaks[1:]]
     return best
+
+
+def match_scan_to_map_topk(scan_local: np.ndarray, map_points: np.ndarray,
+                           length: float, width: float, slice_bands, slice_weights=None,
+                           resolution: float = 0.25, yaw_step_deg: float = 3.0,
+                           query_half_extent_m: float = 75.0,
+                           fine_yaw_step_deg: float = 0.5, fine_yaw_win_deg: float = 4.5,
+                           top_k: int = 3, per_yaw: int = 4, suppress_px: int = 8,
+                           cluster_px: int = 8,
+                           yaw_candidates_deg=None, map_grids=None):
+    """Exhaustive SE(2) match returning the top-K *distinct* bays instead of only the argmax.
+
+    Mirrors `match_scan_to_map`'s coarse pass, but keeps a per-yaw peak list (local
+    suppression), merges the same physical bay across neighbouring yaws by position, then runs
+    the coarse-to-fine yaw refinement around each surviving peak (translation local).
+    Returns a list of (x, y, yaw, score) sorted by score, best first.
+
+    `yaw_candidates_deg` replaces the coarse grid with an explicit set of yaw hypotheses
+    (e.g. from `common.orientation`), skipping the exhaustive 120-yaw sweep while preserving
+    top-K peak extraction across the candidates.
+
+    `map_grids`, when given, is the list of per-band map occupancy grids to reuse (e.g. a caller
+    that also sub-cell refines the returned peaks against the same rasters, see
+    `refine_translation_local`). Default None rebuilds them, so no existing caller changes."""
+    weights = slice_weights or [1.0] * len(slice_bands)
+    if map_grids is None:
+        map_grids = [rasterize_slice(map_points, 0.0, 0.0, length, width, resolution, z_lo, z_hi).grid
+                     for z_lo, z_hi in slice_bands]
+    nx, ny = map_grids[0].shape
+    ref_px = int(round(query_half_extent_m / resolution))
+    if ref_px >= min(nx, ny):
+        raise ValueError(f"query_half_extent_m={query_half_extent_m} doesn't fit inside the map grid")
+
+    if yaw_candidates_deg is None:
+        yaws = np.arange(0.0, 2 * np.pi, np.radians(yaw_step_deg))
+    else:
+        yaws = np.radians(np.asarray(yaw_candidates_deg, dtype=np.float64))
+        if yaws.size == 0 or not np.all(np.isfinite(yaws)):
+            raise ValueError("yaw_candidates_deg must be non-empty and finite; "
+                             "pass None to fall back to the yaw_step_deg grid")
+
+    qn = max(1, int(np.ceil(2 * query_half_extent_m / resolution)))
+    map_ffts = [precompute_map_fft(g, qn, qn) for g in map_grids]
+
+    combined_cache = {}
+
+    def combined_at(yaw: float) -> np.ndarray:
+        """Weighted per-slice correlation summed over all slices at one yaw, as an (nx, ny)
+        score grid (the same quantity `match_scan_to_map` argmaxes over)."""
+        key = round(float(yaw), 7)
+        if key in combined_cache:
+            return combined_cache[key]
+        rotated = rotate_points_2d(scan_local, yaw)
+        combined = np.zeros((nx, ny), dtype=np.float32)
+        for (z_lo, z_hi), (map_f, map_shape), w in zip(slice_bands, map_ffts, weights):
+            query_grid = rasterize_slice(rotated, -query_half_extent_m, -query_half_extent_m,
+                                         length=2 * query_half_extent_m, width=2 * query_half_extent_m,
+                                         resolution=resolution, z_lo=z_lo, z_hi=z_hi).grid
+            full_corr, (qnx, qny) = correlate_translation_full_precomputed(query_grid, map_f, map_shape)
+            slice_scores = reference_point_scores(full_corr, qnx, qny, ref_px, ref_px, nx, ny)
+            combined += w * slice_scores
+        combined_cache[key] = combined
+        return combined
+
+    # coarse pass: raw peaks per yaw with local suppression (mirrors tools/diag_aliasing.py)
+    raw = []
+    for yaw in yaws:
+        work = combined_at(yaw).copy()
+        for _ in range(per_yaw):
+            i, j = np.unravel_index(int(np.argmax(work)), work.shape)
+            sc = float(work[i, j])
+            if sc <= 0.0:
+                break
+            raw.append((sc, i, j, float(yaw)))
+            i0, i1 = max(0, i - suppress_px), min(nx, i + suppress_px + 1)
+            j0, j1 = max(0, j - suppress_px), min(ny, j + suppress_px + 1)
+            work[i0:i1, j0:j1] = -np.inf
+
+    # merge the same physical bay across neighbouring yaws by grid position
+    raw.sort(key=lambda p: -p[0])
+    merged = []
+    for sc, i, j, yaw in raw:
+        if not any((m[1] - i) ** 2 + (m[2] - j) ** 2 <= cluster_px ** 2 for m in merged):
+            merged.append([sc, i, j, yaw])
+
+    if not merged:
+        return [(0.0, 0.0, 0.0, 0.0)]
+
+    # fine-yaw refinement around each surviving peak's yaw. The translation search is kept
+    # LOCAL (a window around the peak's coarse cell): a translation-free fine pass would let
+    # every peak converge onto the single global winner, collapsing distinct bays.
+    window_px = 12  # ~3 m at 0.25 m resolution; captures sub-degree yaw shift, never a bay jump
+    candidates = []
+    for sc, i, j, yaw in merged[:top_k]:
+        best = (i * resolution, j * resolution, float(yaw), sc)
+        if fine_yaw_step_deg and fine_yaw_step_deg > 0.0:
+            c_deg = np.degrees(yaw)
+            fine_yaws = np.arange(c_deg - fine_yaw_win_deg, c_deg + fine_yaw_win_deg
+                                  + fine_yaw_step_deg / 2, fine_yaw_step_deg)
+            fine_yaws = fine_yaws[np.abs(fine_yaws - c_deg) > 1e-9]
+            for yaw_deg in fine_yaws:
+                combined = combined_at(np.radians(yaw_deg))
+                i0, i1 = max(0, i - window_px), min(nx, i + window_px + 1)
+                j0, j1 = max(0, j - window_px), min(ny, j + window_px + 1)
+                local = combined[i0:i1, j0:j1]
+                li, lj = np.unravel_index(int(np.argmax(local)), local.shape)
+                i2, j2 = i0 + li, j0 + lj
+                sc2 = float(combined[i2, j2])
+                if sc2 > best[3]:
+                    best = (i2 * resolution, j2 * resolution, float(np.radians(yaw_deg)), sc2)
+        candidates.append(best)
+
+    candidates.sort(key=lambda c: -c[3])
+    return candidates
+
+
+def _local_map_patches(map_grids, pi: int, pj: int, ref_px: int, qn: int, resolution: float,
+                       query_half_extent_m: float):
+    """Demeaned map patches under a pose, indexed so offset 0 reproduces the coarse score.
+
+    Mirrors the sub-cell block in `match_scan_to_map`: patch[0, 0] is map cell
+    (pi - ref_px, pj - ref_px), so a query rasterised with origin -query_half_extent and
+    shifted by (dx, dy) scores the placement (pi*resolution + dx, pj*resolution + dy)."""
+    nx, ny = map_grids[0].shape
+    patches = []
+    for g in map_grids:
+        patch = np.zeros((qn, qn), dtype=np.float32)
+        i_lo, j_lo = pi - ref_px, pj - ref_px
+        si0, si1 = max(0, i_lo), min(nx, i_lo + qn)
+        sj0, sj1 = max(0, j_lo), min(ny, j_lo + qn)
+        if si1 > si0 and sj1 > sj0:
+            patch[si0 - i_lo:si1 - i_lo, sj0 - j_lo:sj1 - j_lo] = g[si0:si1, sj0:sj1]
+        patches.append(patch - float(g.mean()))
+    return patches
+
+
+def _patch_score(scan_local, patches, slice_bands, weights, resolution, query_half_extent_m,
+                 yaw: float, dx: float, dy: float):
+    """Weighted correlation of the query at (yaw, +dx, +dy) against the local map patches."""
+    shifted = rotate_points_2d(scan_local, yaw) + np.array([dx, dy, 0.0], dtype=np.float32)
+    total = 0.0
+    for (z_lo, z_hi), patch, w in zip(slice_bands, patches, weights):
+        query_grid = rasterize_slice(
+            shifted, -query_half_extent_m, -query_half_extent_m,
+            length=2 * query_half_extent_m, width=2 * query_half_extent_m,
+            resolution=resolution, z_lo=z_lo, z_hi=z_hi).grid
+        total += w * float((query_grid * patch).sum())
+    return total
+
+
+def refine_candidate_local(scan_local: np.ndarray, map_grids, slice_bands, slice_weights,
+                           resolution: float, query_half_extent_m: float, x: float, y: float,
+                           yaw: float, fine_yaw_step_deg: float, fine_yaw_win_deg: float,
+                           refine_step_m: float, refine_radius_m: float):
+    """Local fine-yaw + sub-cell translation refinement of one coarse candidate pose.
+
+    The top-K pass returns candidates on the 3 deg yaw grid; at that mis-rotation a true bay
+    loses ceiling alignment, so feeding it straight into the comparison would understate it.
+    This mirrors what the incumbent got (fine yaw across a window, then the 0.1 m sub-cell
+    lattice) but keeps the translation search local to the candidate's own bay, so it cannot
+    collapse every candidate onto the global winner. Rasterisation and dot products only; no FFT.
+
+    Returns (x, y, yaw, score)."""
+    weights = slice_weights or [1.0] * len(slice_bands)
+    ref_px = int(round(query_half_extent_m / resolution))
+    qn = max(1, int(np.ceil(2 * query_half_extent_m / resolution)))
+    pi, pj = int(round(x / resolution)), int(round(y / resolution))
+    patches = _local_map_patches(map_grids, pi, pj, ref_px, qn, resolution, query_half_extent_m)
+
+    best_yaw, best_score = yaw, _patch_score(
+        scan_local, patches, slice_bands, weights, resolution, query_half_extent_m, yaw, 0.0, 0.0)
+    if fine_yaw_step_deg and fine_yaw_step_deg > 0.0:
+        c_deg = np.degrees(yaw)
+        for yaw_deg in np.arange(c_deg - fine_yaw_win_deg, c_deg + fine_yaw_win_deg
+                                  + fine_yaw_step_deg / 2, fine_yaw_step_deg):
+            if abs(yaw_deg - c_deg) <= 1e-9:
+                continue
+            s = _patch_score(scan_local, patches, slice_bands, weights, resolution,
+                             query_half_extent_m, float(np.radians(yaw_deg)), 0.0, 0.0)
+            if s > best_score:
+                best_yaw, best_score = float(np.radians(yaw_deg)), s
+
+    if not (refine_step_m and refine_step_m > 0.0):
+        return pi * resolution, pj * resolution, best_yaw, best_score
+    rx, ry, score = refine_translation_local(
+        scan_local, map_grids, slice_bands, slice_weights, resolution, query_half_extent_m,
+        x, y, best_yaw, refine_step_m, refine_radius_m)
+    return rx, ry, best_yaw, score
+
+
+def refine_translation_local(scan_local: np.ndarray, map_grids, slice_bands, slice_weights,
+                             resolution: float, query_half_extent_m: float,
+                             x: float, y: float, yaw: float, refine_step_m: float,
+                             refine_radius_m: float):
+    """Sub-cell translation refinement of one pose at fixed yaw, against prebuilt map grids.
+
+    The building block behind `refine_candidate_local`'s translation stage: the incumbent's
+    sub-cell pass `match_scan_to_map` runs on its winner is applied to a candidate so both sit on
+    the same 0.1 m lattice and a true candidate is not understated by quantization. Returns
+    (x, y, score); the yaw is unchanged. No FFT: the demeaned map patch under the pose is fixed
+    and each offset is a rasterisation and a dot product."""
+    weights = slice_weights or [1.0] * len(slice_bands)
+    ref_px = int(round(query_half_extent_m / resolution))
+    qn = max(1, int(np.ceil(2 * query_half_extent_m / resolution)))
+    pi, pj = int(round(x / resolution)), int(round(y / resolution))
+    patches = _local_map_patches(map_grids, pi, pj, ref_px, qn, resolution, query_half_extent_m)
+    offsets = np.arange(-refine_radius_m, refine_radius_m + refine_step_m / 2, refine_step_m)
+    best = None
+    for dx in offsets:
+        for dy in offsets:
+            s = _patch_score(scan_local, patches, slice_bands, weights, resolution,
+                             query_half_extent_m, yaw, float(dx), float(dy))
+            if best is None or s > best[0]:
+                best = (s, pi * resolution + float(dx), pj * resolution + float(dy))
+    if best is None:
+        return x, y, 0.0
+    return best[1], best[2], best[0]

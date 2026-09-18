@@ -31,3 +31,30 @@ htmlcov/
 
 # Fetched by tools/fetch_map.sh, not tracked: 202 MB, over the blob limit
 map/
+
+#Unnecesary Files
+/testing
+/sessions
+/latest_scenarios
+
+# Development notes and experiment output. Pruned from this branch; the full history,
+# including every file below, is preserved on pranay-ansh-tech.
+md_files/
+/reports
+/results_w3
+/results_300
+
+endterm_report.tex
+Eternal.ag_PS_TechQuest.pdf
+RUN_GUIDE.md
+walkthrough/
+
+# Camera-depth experiments, kept out of the judge-facing tree. They need onnxruntime,
+# which docker/runtime.Dockerfile deliberately omits, and their scorer did not beat the
+# shipped camera front-end (see REPORT.md); models/ is the untracked ONNX weight they use.
+/models/
+baselines/bl_vpr_rerank/depth_render.py
+baselines/bl_vpr_rerank/monodepth.py
+baselines/bl_vpr_rerank/test_depth_render.py
+baselines/bl_vpr_rerank/test_monodepth.py
+tools/diag_ceiling_gate.py
