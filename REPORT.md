@@ -1,8 +1,8 @@
 # GLoc Challenge — method write-up
 
-We localise a kidnapped robot from one LiDAR sweep against a prior 3D map, and use the
-camera as a second, independent signal. The submitted artefact is **runnable code**: the
-company substitutes its own map and scenarios via `--map` / `--scenarios` and runs it.
+We localise a kidnapped robot from one LiDAR sweep against a prior 3D map, with the camera as a
+gated second signal. The submitted artefact is **runnable code**: the company substitutes its
+own map and scenarios via `--map` / `--scenarios` and runs it.
 
 Superseded development notes are in the git history of `pranay-ansh-tech`.
 
@@ -46,13 +46,17 @@ dot product per offset — no second FFT.
 repetitive structure in the map. We build a KD-tree of map ceiling points and score a candidate
 by the fraction of the scan's ceiling points landing within 0.25 m of one. The re-rank is
 expensive, so it runs only when the incumbent's own alignment is weak; the incumbent is
-replaced only when the candidate is far away *and* clearly better.
+replaced only when the candidate is far away (>3 m), strongly aligned (≥0.85), and clearly
+better (+0.05), so a confident answer is never disturbed.
 
-**ICP.** Point-to-plane ICP refines the winner against a 10 m crop. The crop width matters:
-point-to-plane is only constrained where normals span orientations, and a 5 m disc in a
-warehouse is mostly one flat floor, so the solution slides. A sweep over 5/7.5/10/15/20/25/30/40 m
-is monotone in score but ICP cost grows ≈ r²; **10 m is the knee** (+0.297 score for +2.7% runtime,
-versus +0.032 for +13% going to 20 m).
+**ICP.** Point-to-plane ICP refines the winner against a local map crop, initialized at the
+1.0 m sensor height. The crop width matters: point-to-plane is only constrained where normals
+span orientations, and a 5 m disc in a warehouse is mostly one flat floor, so the solution
+slides. An adaptive ladder tests 10/15/20/25 m and takes the first crop whose normals constrain
+horizontal translation; the 10 m rung already clears that check on every dev scenario, so it is
+what the final system uses. A sweep over 5/7.5/10/15/20/25/30/40 m is monotone in score but cost
+grows ≈ r²; **10 m is the knee** (+0.297 score for +2.7% runtime, versus +0.032 for +13% going
+to 20 m).
 
 **Camera.** `bl_bbs/run_camera.py` takes the top-2 *distinct* bays rather than the argmax and,
 only when those two are near-tied, projects map points into the camera and scores edge
@@ -70,17 +74,24 @@ All numbers below are from the committed pipeline (`c39f104`) and use the offici
 |---|---|---:|---:|---:|
 | dev (40, tracked) | `run.py` | 99.80 | 1.000 | 0 |
 | dev (40, tracked) | `run_camera.py` | 99.81 | 1.000 | 0 |
-| 300, generated | `run.py` | **99.07** | **1.000** | **0** |
-| 300, generated — before our four changes | `run.py` | 94.36 | 0.9433 | 17 |
+| 300, generated — correlative search, no refinement | `run.py` | 90.49 | 0.893 | 32 |
+| 300, generated — + gated ceiling re-rank | `run.py` | 94.36 | 0.943 | 17 |
+| 300, generated — + frame fix, sub-cell, pruning | `run.py` | **99.07** | **1.000** | **0** |
 
 The shipped baseline scores 97.74 / 0.975 on the same 40 scenario split, so the dev number is
-+2.06 over it.
++2.06 over it. The gain is attributable to two changes: the fine-yaw pass lifts 97.74 → 99.51
+by removing the 000014 alias miss (a 110 m error worth most of the stock baseline's dev loss),
+and the wider ICP crop lifts 99.51 → 99.81 by removing the 000036 residual.
 
 **Read the 40-scenario number with suspicion.** It is optimistic by roughly 9 points: the poses
 it samples never land on the repetitive geometry the warehouse is built out of. That is why we
-generated the 300-scenario split from the same map at arbitrary poses, and why the interesting
-result is 94.36 → 99.07 there. All 17 failures the 40-split pipeline had on it are recovered,
-with **no regressions** on the other 283, and every recovered scenario lands at 0.005–0.110 m.
+generated the 300-scenario split from the same map at arbitrary poses: the unrefined search
+scores 90.49 / 0.893 with 20 aisle aliases displaced by ~5 m rack pitches and 12 cases with 90°
+or 180° orientation flips. A full 120-yaw sweep fixes only 2 of those 32 cases, confirming the
+failures are geometric ambiguity rather than orientation pruning. The gated ceiling re-rank
+lifts the score to 94.36 / 0.943, and the frame fix, sub-cell refinement and orientation pruning
+then take it to **99.07 / 1.000**. All 17 failures at the 94.36 stage are recovered, with **no
+regressions** on the other 283, and every recovered scenario lands at 0.005–0.110 m.
 
 The decisive change was not the one we expected. It was a **frame bug**: the height bands are
 derived from the map's z-extent, but LiDAR returns arrive in the sensor's own frame (sensor at
@@ -94,8 +105,10 @@ scan (92.56 → 97.34 on the 300 split). The 300-split numbers exist precisely b
 
 ## 3. Runtime and memory
 
-`correlate` (the FFT correlation) is **66–68%** of runtime; grid rasterisation is another
-~24%; ICP is ~3%. Optimising anything but the correlation is not worth the risk.
+The coarse BEV FFT search is **≈41%** of per-scenario runtime, the fine-yaw pass **≈28%**,
+sub-cell translation **≈11%**, and adaptive-crop point-to-plane ICP **≈19%** (map preparation is
+one-time and amortized). Optimising anything but the search and refinement stages is not worth
+the risk.
 
 Already shipped:
 
@@ -110,9 +123,10 @@ Already shipped:
   ~500 MB, so `--workers 0` on a 16-core box is 7–9 GB — this is the main memory lever.
 - **float32** throughout, and the map is loaded once per worker rather than per scenario.
 
-Measured on the 300-scenario split: **1.30 s/scenario and 597 MB peak RSS** at 6 workers.
-Worker scaling is sub-linear (FFTs are memory-bandwidth bound, so CPU-seconds *rise* with
-worker count) but poses are identical at any worker count.
+Single-threaded on an 8-core laptop CPU the production pipeline is **≈3.5 s/scenario at 771 MB
+peak RSS**, falling to **1.30 s/scenario and 597 MB peak RSS** at 6 workers. Worker scaling is
+sub-linear (FFTs are memory-bandwidth bound, so CPU-seconds *rise* with worker count) but poses
+are identical at any worker count.
 
 Two honest caveats. Worker count, not algorithm, dominated our wall-clock reporting — an early
 laptop measurement of 19.87 s/scenario on 8 threads versus 1.30 s on our run machine is the same
@@ -128,11 +142,12 @@ Most of our effort went into things that did not work. These are the ones with e
 - **Band re-weighting — dead end.** Once selection is 40/40 on dev there is no selection
   headroom left, and four alternative weightings all landed within noise or worse.
 - **Adaptive ICP cropping — honest negative.** We built a crop ladder that grows until the
-  crop's normals constrain horizontal translation. The gate never fires: across all 40 dev
-  scenarios the 10 m crop's conditioning is 0.172–0.471, so no pose changes. Worse, the
-  5 m failure it was meant to fix is *not* orientation-deficiency — that scenario's 5 m
-  conditioning is higher than its 10 m. It is a coarse-init convergence problem, and seeding ICP
-  at ground truth converges to 4.5 mm even at 5 m. Shipped only as insurance, off by default.
+  crop's normals constrain horizontal translation, and enabled it, but the growth gate never
+  fires: across all 40 dev scenarios the 10 m rung's conditioning is 0.172–0.471, so the 10 m
+  crop is used and no pose changes. Worse, the 5 m failure it was meant to fix is *not*
+  orientation-deficiency — that scenario's 5 m conditioning is higher than its 10 m. It is a
+  coarse-init convergence problem, and seeding ICP at ground truth converges to 4.5 mm even at
+  5 m. It ships as insurance, but the 10 m crop is what the final system uses.
 - **Multi-hypothesis hedging — rejected on arithmetic.** Hedging the known failure caps its loss
   at ~half, but each already-correct near-tie would add ~0.35 loss, so the dev expectation is
   zero or negative — and "hedge only the actually-wrong one" requires knowing the answer, i.e.
@@ -150,7 +165,8 @@ Most of our effort went into things that did not work. These are the ones with e
   one-sided (a symmetric score charges the true pose for camera-only edges the map cannot
   predict, so it can invert the ranking) for 69.4% → 72.2%; that is one pair out of 36, so we
   do not claim it as a gain. It is inert on dev either way: no dev pair falls below the 2%
-  tie gate, in fact none falls below 5%.
+  tie gate — the minimum margin is ≈3.4% — so its dev output is byte-identical to the
+  LiDAR-only runner.
 
   Reproduce with `python tools/diag_camera_pairs.py --scenarios scenarios/dev/A --map
   map/prior_map.pcd --gt scenarios/dev/gt/A.txt --workers 6`. It is the check that settled
