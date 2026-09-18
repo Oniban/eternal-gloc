@@ -25,7 +25,8 @@ from PIL import Image
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from common.bev import build_slice_bands, match_scan_to_map_topk
 from common.icp import refine_pose, crop_map_near
-from common.pcd import load_xyz_f32
+from common.pcd import load_xyz_f32, sanitize_xyz, unusable_reason
+from common.resources import cap_workers
 from common.orientation import dominant_normal, yaw_candidates_deg
 from common.submission_writer import (
     SubmissionWriter, write_submission_meta, pose_matrix_from_xy_yaw, WEIGHT_DECIMALS,
@@ -94,8 +95,10 @@ def camera_edge_score(original_map, x_world, y_world, yaw, z, T_base_camera, K, 
 
 def run_scenario(scenario_dir, map_points, original_map, x_min, y_min, length, width,
                  slice_bands, slice_weights, query_half_extent_m, map_orientation=None):
-    scan = np.asarray(o3d.io.read_point_cloud(
-        os.path.join(scenario_dir, "lidar.pcd")).points).astype(np.float32)
+    scan = sanitize_xyz(np.asarray(o3d.io.read_point_cloud(
+        os.path.join(scenario_dir, "lidar.pcd")).points))
+    if scan.shape[0] == 0:
+        raise ValueError(f"{scenario_dir}/lidar.pcd has no finite points")
 
     yaw_candidates = _pruned_yaws(scan, map_orientation)
 
@@ -183,11 +186,16 @@ def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weigh
 
 def _run_one(scenario_id):
     t0 = time.time()
-    hyps, pruned = run_scenario(
-        os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"], _CTX["original_map"],
-        _CTX["x_min"], _CTX["y_min"], _CTX["length"], _CTX["width"],
-        _CTX["slice_bands"], _CTX["slice_weights"], _CTX["query_half_extent_m"],
-        _CTX.get("map_orientation"))
+    try:
+        hyps, pruned = run_scenario(
+            os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"], _CTX["original_map"],
+            _CTX["x_min"], _CTX["y_min"], _CTX["length"], _CTX["width"],
+            _CTX["slice_bands"], _CTX["slice_weights"], _CTX["query_half_extent_m"],
+            _CTX.get("map_orientation"))
+    except Exception as exc:
+        # One bad scenario must not abort the batch: emit no hypothesis for it and continue.
+        print(f"{scenario_id}: skipped ({type(exc).__name__}: {exc})")
+        return scenario_id, None, False, time.time() - t0
     return scenario_id, hyps, pruned, time.time() - t0
 
 
@@ -196,13 +204,23 @@ def main():
     parser.add_argument("--scenarios", required=True)
     parser.add_argument("--map", required=True)
     parser.add_argument("--out", required=True)
-    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=0,
+                         help="parallel scenario workers (0 = all cores, capped by available "
+                              "memory; 1 = sequential)")
     parser.add_argument("--no-orient-prune", action="store_true",
                          help="disable orientation-pruned yaw search and run the full "
                               "120-hypothesis coarse sweep")
     args = parser.parse_args()
 
     map_points = load_xyz_f32(args.map)
+    scenario_ids = sorted(d for d in os.listdir(args.scenarios)
+                           if os.path.isdir(os.path.join(args.scenarios, d)))
+    problem = unusable_reason(map_points)
+    if problem is not None:
+        print(f"map {args.map} is unusable: {problem}; writing an empty submission "
+              f"for {len(scenario_ids)} scenario(s)")
+        SubmissionWriter(args.out).write()
+        return
     x_min, x_max = float(map_points[:, 0].min()), float(map_points[:, 0].max())
     y_min, y_max = float(map_points[:, 1].min()), float(map_points[:, 1].max())
     z_min, z_max = float(map_points[:, 2].min()), float(map_points[:, 2].max())
@@ -223,11 +241,12 @@ def main():
                   f"does not clear the gate (mod-90 needs a Manhattan map)")
             map_orientation = None
 
-    scenario_ids = sorted(d for d in os.listdir(args.scenarios)
-                           if os.path.isdir(os.path.join(args.scenarios, d)))
-
-    workers = args.workers if args.workers > 0 else (os.cpu_count() or 1)
-    workers = max(1, min(workers, len(scenario_ids)))
+    # run_camera keeps both the shifted and the original map in every worker, so its footprint
+    # is larger than run.py's; cap the pool by the host's memory ceiling.
+    per_worker_bytes = 2 * map_points.nbytes + 500 * 1024 ** 2
+    workers = cap_workers(args.workers, len(scenario_ids), per_worker_bytes)
+    if args.workers > 0 and workers < args.workers:
+        print(f"capping workers to {workers} (requested {args.workers}) to bound memory")
     init_args = (args.map, x_min, y_min, length, width, slice_bands, slice_weights,
                  query_half_extent_m, args.scenarios, map_orientation)
 
@@ -243,7 +262,10 @@ def main():
 
     cpu_sec_total = sum(r[-1] for r in results)
     n_pruned = sum(1 for r in results if r[2])
+    n_failed = sum(1 for r in results if r[1] is None)
     for scenario_id, hyps, pruned, elapsed in results:
+        if hyps is None:
+            continue
         for k, h in enumerate(hyps):
             writer.add(scenario_id, h["T"], weight=h["w"], k=k)
         ws = ",".join(f"{h['w']:.4f}" for h in hyps)
@@ -262,7 +284,8 @@ def main():
                 "orient_pruned_scenarios": n_pruned,
                 "orient_map_subsample_cap": ORIENT_MAP_SUBSAMPLE_CAP,
                 "orient_map_subsample_seed": ORIENT_MAP_SUBSAMPLE_SEED,
-                "workers": workers, "cpu_sec_total": cpu_sec_total},
+                "workers": workers, "cpu_sec_total": cpu_sec_total,
+                "scenarios_failed": n_failed},
         n_scenarios=len(scenario_ids))
     print(f"wrote {args.out} ({len(scenario_ids)} scenarios)")
 

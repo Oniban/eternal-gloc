@@ -21,7 +21,8 @@ from common.ambiguity import (best_ceiling_candidate, build_ceiling_index, ceili
                               CEILING_CANDIDATE_MIN, CEILING_OVERRIDE_MARGIN)
 from common.icp import (adaptive_refine_pose, crop_map_near, refine_pose, ICP_CROP_LADDER_M,
                         ICP_CROP_COND_TAU)
-from common.pcd import load_xyz_f32
+from common.pcd import load_xyz_f32, sanitize_xyz, unusable_reason
+from common.resources import cap_workers
 from common.orientation import dominant_normal, yaw_candidates_deg
 from common.submission_writer import SubmissionWriter, write_submission_meta, pose_matrix_from_xy_yaw
 
@@ -101,7 +102,9 @@ def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width
                   ceiling_tree=None, ceil_lo: float = None, ambiguity: bool = True,
                   icp_info: dict = None):
     lidar_path = os.path.join(scenario_dir, "lidar.pcd")
-    scan = np.asarray(o3d.io.read_point_cloud(lidar_path).points).astype(np.float32)
+    scan = sanitize_xyz(np.asarray(o3d.io.read_point_cloud(lidar_path).points))
+    if scan.shape[0] == 0:
+        raise ValueError(f"{lidar_path} has no finite points")
 
     yaw_candidates = _pruned_yaws(scan, map_orientation)
 
@@ -200,14 +203,21 @@ def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weigh
 def _run_one(scenario_id: str):
     t0 = time.time()
     icp_info = {}
-    result = run_scenario(
-        os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"],
-        _CTX["length"], _CTX["width"], _CTX["slice_bands"], _CTX["slice_weights"],
-        _CTX["query_half_extent_m"], _CTX["map_orientation"],
-        refine_step_m=_CTX["refine_step_m"], return_pruned=True,
-        adaptive_crop=_CTX["adaptive_crop"], conditioning_tau=_CTX["conditioning_tau"],
-        ceiling_tree=_CTX["ceiling_tree"], ceil_lo=_CTX["ceil_lo"], ambiguity=_CTX["ambiguity"],
-        icp_info=icp_info)
+    try:
+        result = run_scenario(
+            os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"],
+            _CTX["length"], _CTX["width"], _CTX["slice_bands"], _CTX["slice_weights"],
+            _CTX["query_half_extent_m"], _CTX["map_orientation"],
+            refine_step_m=_CTX["refine_step_m"], return_pruned=True,
+            adaptive_crop=_CTX["adaptive_crop"], conditioning_tau=_CTX["conditioning_tau"],
+            ceiling_tree=_CTX["ceiling_tree"], ceil_lo=_CTX["ceil_lo"], ambiguity=_CTX["ambiguity"],
+            icp_info=icp_info)
+    except Exception as exc:
+        # A single unreadable or empty scan must not abort the whole batch: emit no hypothesis
+        # for it (the scorer charges maximal loss) and let the other scenarios complete.
+        print(f"{scenario_id}: skipped ({type(exc).__name__}: {exc})")
+        return (scenario_id, None, None, None, float("-inf"), 0.0, None, False,
+                time.time() - t0, {"failed": True})
     return (scenario_id, *result, time.time() - t0, icp_info)
 
 
@@ -217,7 +227,8 @@ def main():
     parser.add_argument("--map", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--workers", type=int, default=0,
-                         help="parallel scenario workers (0 = all cores, 1 = sequential)")
+                         help="parallel scenario workers (0 = all cores, capped by available "
+                              "memory; 1 = sequential)")
     parser.add_argument("--no-orient-prune", action="store_true",
                          help="disable orientation-pruned yaw search and run the full "
                               "120-hypothesis coarse sweep (the pre-pruning behaviour)")
@@ -239,6 +250,16 @@ def main():
     ambiguity = not args.no_ambiguity
 
     map_points = load_xyz_f32(args.map)
+    scenario_ids = sorted(d for d in os.listdir(args.scenarios)
+                           if os.path.isdir(os.path.join(args.scenarios, d)))
+    problem = unusable_reason(map_points)
+    if problem is not None:
+        # The map is the substituted input. If it carries no usable geometry, emit an empty
+        # submission rather than dying on a reduction, so the harness still gets a file.
+        print(f"map {args.map} is unusable: {problem}; writing an empty submission "
+              f"for {len(scenario_ids)} scenario(s)")
+        SubmissionWriter(args.out).write()
+        return
     x_min, x_max = float(map_points[:, 0].min()), float(map_points[:, 0].max())
     y_min, y_max = float(map_points[:, 1].min()), float(map_points[:, 1].max())
     z_min, z_max = float(map_points[:, 2].min()), float(map_points[:, 2].max())
@@ -268,11 +289,13 @@ def main():
             map_orientation = None
 
     writer = SubmissionWriter(args.out)
-    scenario_ids = sorted(d for d in os.listdir(args.scenarios)
-                           if os.path.isdir(os.path.join(args.scenarios, d)))
 
-    workers = args.workers if args.workers > 0 else (os.cpu_count() or 1)
-    workers = max(1, min(workers, len(scenario_ids)))
+    # Each worker reloads the whole map and builds its own grids, FFTs and KD-tree, so the
+    # pool's footprint scales with the worker count; cap it by the host's memory ceiling.
+    per_worker_bytes = map_points.nbytes + 400 * 1024 ** 2
+    workers = cap_workers(args.workers, len(scenario_ids), per_worker_bytes)
+    if args.workers > 0 and workers < args.workers:
+        print(f"capping workers to {workers} (requested {args.workers}) to bound memory")
     init_args = (args.map, x_min, y_min, length, width, slice_bands, slice_weights,
                  query_half_extent_m, args.scenarios, map_orientation, refine_step_m,
                  adaptive_crop, args.icp_cond_tau, ambiguity)
@@ -290,11 +313,14 @@ def main():
 
     cpu_sec_total = sum(r[-2] for r in results)
     n_pruned = sum(1 for r in results if r[-3])
+    n_failed = sum(1 for r in results if r[1] is None)
     radii = [r[-1].get("icp_crop_radius_m") for r in results
              if r[-1].get("icp_crop_radius_m") is not None]
     n_expanded = sum(1 for r in radii if r > ICP_CROP_LADDER_M[0])
     n_override = sum(1 for r in results if r[-1].get("ambiguity_override"))
     for scenario_id, x, y, yaw, score, fitness, per_slice, pruned, elapsed, icp_info in results:
+        if x is None:
+            continue
         # answers are in the ORIGINAL map frame (undo the shift above)
         T = pose_matrix_from_xy_yaw(x + x_min, y + y_min, yaw, z=SENSOR_HEIGHT_M)
         writer.add(scenario_id, T, weight=1.0, k=0)
@@ -328,7 +354,8 @@ def main():
                 "orient_pruned_scenarios": n_pruned,
                 "orient_map_subsample_cap": ORIENT_MAP_SUBSAMPLE_CAP,
                 "orient_map_subsample_seed": ORIENT_MAP_SUBSAMPLE_SEED,
-                 "workers": workers, "cpu_sec_total": cpu_sec_total},
+                 "workers": workers, "cpu_sec_total": cpu_sec_total,
+                 "scenarios_failed": n_failed},
         n_scenarios=len(scenario_ids),
     )
     print(f"wrote {args.out} ({len(scenario_ids)} scenarios)")
