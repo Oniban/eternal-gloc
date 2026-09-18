@@ -1,6 +1,7 @@
 import numpy as np
 
-from run import build_slice_bands, run_scenario
+from run import build_slice_bands, run_scenario  # noqa: F401 (also puts baselines/ on sys.path)
+from common.ambiguity import build_ceiling_index
 
 
 def _cluster(cx, cy, cz, n=200, spread=0.3, rng=None):
@@ -56,3 +57,44 @@ def test_run_scenario_recovers_known_pose_with_icp_refinement(tmp_path):
     assert fitness > 0.0, "ICP found zero correspondences, likely the init_z regression"
     assert abs(x - true_x) < 0.5
     assert abs(y - true_y) < 0.5
+
+
+def test_run_scenario_hedges_a_near_tied_rack_pitch_alias(tmp_path):
+    """Two identical bays exactly one rack pitch apart are indistinguishable on the ceiling, so
+    the re-rank must keep the incumbent and submit the neighbouring bay as a second weighted
+    hypothesis (capping the bounded loss) instead of silently committing to one."""
+    import open3d as o3d
+
+    rng = np.random.default_rng(0)
+    sensor_height = 1.0
+    true_yaw = np.radians(30.0)
+    feature_low = _cluster(0.0, 0.0, 0.5 - sensor_height, rng=rng)
+    feature_high = _cluster(0.0, 0.0, 10.5 - sensor_height, rng=rng)
+    scan_local = np.concatenate([feature_low, feature_high], axis=0)
+
+    c, s = np.cos(true_yaw), np.sin(true_yaw)
+    R = np.array([[c, -s], [s, c]])
+    bays = [(15.0, 8.0), (20.0, 8.0)]  # exactly 5 m apart, identical structure
+    map_pts = []
+    for bx, by in bays:
+        for feat in (feature_low, feature_high):
+            world_xy = feat[:, :2] @ R.T + np.array([bx, by])
+            map_pts.append(np.concatenate([world_xy, feat[:, 2:3] + sensor_height], axis=1))
+    map_points = np.concatenate(map_pts, axis=0).astype(np.float32)
+
+    scenario_dir = tmp_path / "000000"
+    scenario_dir.mkdir()
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(scan_local.astype(np.float64))
+    o3d.io.write_point_cloud(str(scenario_dir / "lidar.pcd"), pcd)
+
+    bands, weights = build_slice_bands(z_min=0.0, z_max=12.0)
+    tree = build_ceiling_index(map_points, bands[-1][0])
+    icp_info = {}
+    run_scenario(str(scenario_dir), map_points, length=40.0, width=40.0,
+                 slice_bands=bands, slice_weights=weights, query_half_extent_m=15.0,
+                 ceiling_tree=tree, ceil_lo=bands[-1][0], ambiguity=True, icp_info=icp_info)
+
+    assert icp_info["incumbent_ceiling_align"] > 0.9
+    assert icp_info["ceiling_decision"].startswith("hedge"), icp_info["ceiling_decision"]
+    assert icp_info["hedge_refined_pose"] is not None

@@ -2,7 +2,7 @@ import numpy as np
 
 from bev import (
     rasterize_slice, rotate_points_2d, correlate_translation_full,
-    reference_point_scores, match_scan_to_map,
+    reference_point_scores, match_scan_to_map, refine_translation_local,
 )
 
 
@@ -68,3 +68,74 @@ def test_match_scan_to_map_recovers_a_known_pose():
     assert abs(y - true_y) < 0.5
     yaw_err_deg = np.degrees(abs(((yaw - true_yaw + np.pi) % (2 * np.pi)) - np.pi))
     assert yaw_err_deg < 10.0
+
+
+def test_refine_translation_local_recovers_off_lattice_offset():
+    """The candidate refinement must move a pose off the 0.25 m search lattice onto the 0.1 m
+    sub-cell lattice, so a true candidate can align like the refined incumbent."""
+    rng = np.random.default_rng(0)
+    true_yaw = np.radians(20.0)
+    feature = _cluster(0.0, 0.0, 0.5, rng=rng)
+    c, s = np.cos(true_yaw), np.sin(true_yaw)
+    R = np.array([[c, -s], [s, c]])
+    # 7.07 sits off the 0.25 m lattice; the sub-cell pass can only reach 7.1
+    world_xy = feature[:, :2] @ R.T + np.array([12.07, 7.07])
+    map_points = np.concatenate([world_xy, feature[:, 2:3]], axis=1)
+
+    bands, weights = [(0.0, 1.0)], [1.0]
+    map_grids = [rasterize_slice(map_points, 0.0, 0.0, 40.0, 40.0, 0.25, zlo, zhi).grid
+                 for zlo, zhi in bands]
+    # start on the coarse lattice point the global search would return
+    rx, ry, _score = refine_translation_local(
+        feature, map_grids, bands, weights, resolution=0.25, query_half_extent_m=5.0,
+        x=12.0, y=7.0, yaw=true_yaw, refine_step_m=0.1, refine_radius_m=0.2)
+
+    assert abs(rx - 12.1) < 0.02, f"x not on the sub-cell lattice: {rx}"
+    assert abs(ry - 7.1) < 0.02, f"y not on the sub-cell lattice: {ry}"
+
+
+def test_return_peaks_yields_refined_rivals_at_the_winner_yaw():
+    """A periodic map (two identical bays 5 m apart) is the one-aisle alias in miniature: the
+    correlation has two equal peaks, and the runner-up *is* the adjacent bay. `return_peaks`
+    must hand that rival back at the winner's yaw and on the refined lattice -- a caller
+    comparing the two on an independent signal is only fair if neither was left quantized."""
+    rng = np.random.default_rng(0)
+    true_yaw = np.radians(35.0)
+    feature = _cluster(0.0, 0.0, 0.5, rng=rng)
+
+    c, s = np.cos(true_yaw), np.sin(true_yaw)
+    R = np.array([[c, -s], [s, c]])
+    bays = [(12.0, 7.0), (17.10, 7.0)]  # 5.1 m apart; 17.10 sits off the 0.25 m lattice
+    map_points = np.concatenate([
+        np.concatenate([feature[:, :2] @ R.T + np.array(bay), feature[:, 2:3]], axis=1)
+        for bay in bays], axis=0)
+
+    x, y, yaw, _score, _per, siblings = match_scan_to_map(
+        feature, map_points, length=40.0, width=40.0, slice_bands=[(0.0, 1.0)],
+        resolution=0.25, yaw_step_deg=5.0, query_half_extent_m=5.0,
+        refine_step_m=0.1, refine_radius_m=0.2, refine_top_k=2, return_peaks=True,
+    )
+
+    assert siblings, "the adjacent bay is the runner-up peak and must be reported"
+    sx, sy, syaw, sscore = siblings[0]
+    assert abs(syaw - yaw) < 1e-9, "rivals must share the winner's yaw to be comparable"
+    # the rival is the *other* bay, not a neighbouring lobe of the same one
+    assert 4.0 < np.hypot(sx - x, sy - y) < 6.0
+    # and it reached that bay on the fine lattice: the coarse 0.25 m peak for bay 2 is 17.00,
+    # so landing within 3 cm of 17.10 is only possible if the sub-cell pass refined it too
+    assert abs(sx - 17.10) < 0.03, f"rival not refined: x={sx}"
+    assert sscore > 0.0
+
+
+def test_return_peaks_is_empty_without_refinement():
+    """Without the sub-cell pass there is no refined peak list, so callers must get an empty
+    list rather than the coarse lattice points dressed up as comparable rivals."""
+    rng = np.random.default_rng(0)
+    feature = _cluster(5.0, 5.0, 0.5, rng=rng)
+
+    x, y, yaw, score, per_slice, siblings = match_scan_to_map(
+        feature, feature, length=40.0, width=40.0, slice_bands=[(0.0, 1.0)],
+        resolution=0.25, yaw_step_deg=5.0, query_half_extent_m=5.0, return_peaks=True,
+    )
+
+    assert siblings == []

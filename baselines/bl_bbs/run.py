@@ -17,8 +17,9 @@ import open3d as o3d
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from common.bev import build_slice_bands, match_scan_to_map
 from common.ambiguity import (best_ceiling_candidate, build_ceiling_index, ceiling_alignment,
-                              scan_ceiling_points, CEILING_TAU_M, OVERRIDE_DIST_M,
-                              CEILING_CANDIDATE_MIN, CEILING_OVERRIDE_MARGIN)
+                              scan_ceiling_points, choose_ambiguity_action, rack_pitch_neighbours,
+                              CEILING_TAU_M, OVERRIDE_DIST_M, CEILING_OVERRIDE_MARGIN,
+                              HEDGE_TIE_MARGIN, HEDGE_WEIGHT, RACK_PITCH_M)
 from common.icp import (adaptive_refine_pose, crop_map_near, refine_pose, ICP_CROP_LADDER_M,
                         ICP_CROP_COND_TAU)
 from common.pcd import load_xyz_f32, sanitize_xyz, unusable_reason
@@ -43,14 +44,19 @@ REFINE_RADIUS_M = 0.2
 REFINE_TOP_K = 2
 # 3D ceiling re-rank: the binary BEV unions all heights, so adjacent rack rows and 90/180-deg
 # flips score almost identically. The ceiling (trusses/lamps/HVAC) is the least repetitive
-# structure in the map, so re-ranking the top distinct BEV peaks by how tightly the scan's
-# ceiling points land on the map's separates them. The re-rank is expensive (a second top-K
-# pass + KD-tree queries), so it only runs when the incumbent's own ceiling alignment is weak:
-# at the true pose that alignment is high, at an aliased bay it is lower (the 7 residual
-# failures sit at 0.69-0.89, true poses above 0.95). Recalibrated 0.98 -> 0.93 -> 0.90 on the
-# 300-scenario split: 0.93 fired on a *correct* pose whose alias aligned better (000046,
-# incumbent 0.903), so the gate now sits above the genuine failures' max (0.893) and below it.
-CEILING_INCUMBENT_GATE = 0.90
+# structure in the map, so re-ranking distinct candidate poses by how tightly the scan's ceiling
+# points land on the map's separates them. The decision is *relative*: a candidate replaces the
+# incumbent only if it beats it by CEILING_OVERRIDE_MARGIN on the same sub-cell lattice, so
+# there is no absolute alignment floor that a confidently aligned alias can hide behind. The
+# deterministic candidate set -- refined sibling peaks plus the rack-pitch neighbours -- is
+# scored on every scenario, so a ~5 m alias can no longer hide behind a high absolute alignment.
+# The top-K BEV pass is the expensive part (it rebuilds the map FFTs), so it stays behind a gate.
+# That gate is deliberately high: 0.95 sits *above* the alias distribution, so it only skips the
+# pass on an incumbent that is already almost certainly the true pose, instead of sitting at 0.90
+# where a confidently aligned alias could suppress the re-rank entirely.
+CEILING_INCUMBENT_GATE = 0.95
+# A near-tied rack-pitch rival is submitted as a second weighted hypothesis instead of being
+# silently dropped.
 # 5 m was too small a context window for ICP to constrain the fit. Point-to-plane ICP is only
 # pinned where surface normals span several orientations, and a 5 m disc around a warehouse
 # pose is mostly one flat floor, so the solution slides (scenario 000036 lands 0.175 m / 2.4 deg
@@ -114,39 +120,85 @@ def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width
     # SENSOR_HEIGHT_M init, and the yaw estimate above is z-invariant.
     scan_map_frame = scan + np.array([0.0, 0.0, SENSOR_HEIGHT_M], dtype=np.float32)
 
-    x, y, yaw, score, per_slice = match_scan_to_map(
+    x, y, yaw, score, per_slice, sibling_peaks = match_scan_to_map(
         scan_map_frame, map_points, length, width, slice_bands, slice_weights,
         resolution=RESOLUTION_M, yaw_step_deg=YAW_STEP_DEG, query_half_extent_m=query_half_extent_m,
         fine_yaw_step_deg=FINE_YAW_STEP_DEG, fine_yaw_win_deg=FINE_YAW_WIN_DEG,
         yaw_candidates_deg=yaw_candidates,
         refine_step_m=refine_step_m, refine_radius_m=REFINE_RADIUS_M, refine_top_k=REFINE_TOP_K,
+        return_peaks=True,
     )
 
-    # 3D ceiling re-rank (see CEILING_INCUMBENT_GATE). The incumbent is already sub-cell refined;
-    # an overridden candidate is a coarse 0.25 m placement and the ICP below refines it. The
-    # candidate search bands the scan, so it gets the map-frame copy; the alignment signal lifts
-    # raw scan z itself.
+    # 3D ceiling re-rank. The incumbent is already sub-cell/fine-yaw refined, so every rival is
+    # put through the same refinement before the comparison: the refined sibling peaks come out
+    # of the winner's own pass, the rack-pitch neighbours are exact shifts of the refined
+    # incumbent, and the top-K BEV peaks are refined inside best_ceiling_candidate. The decision
+    # is relative (see choose_ambiguity_action): an absolute gate would hide a confidently
+    # aligned alias, while the margin alone protects a good incumbent once both sides are
+    # measured on the same lattice. The candidate search bands the scan, so it gets the map-frame
+    # copy; the alignment signal lifts raw scan z itself.
     info = {} if icp_info is None else icp_info
     info["ambiguity_override"] = False
     info["incumbent_ceiling_align"] = None
+    # Decision trace. A graded run is a text file, so when the re-rank misbehaves on unseen data
+    # the only way to see why is to have recorded the numbers that decided it.
+    info["incumbent_pose"] = (float(x), float(y), float(yaw))
+    info["candidate_ceiling_align"] = None
+    info["candidate_pose"] = None
+    info["ceiling_decision"] = "disabled"
+    info["sibling_aligns"] = None
+    info["hedge_pose"] = None
+    info["hedge_refined_pose"] = None
+    info["hedge_weight"] = None
     if ambiguity and ceiling_tree is not None and ceil_lo is not None:
         scan_ceil = scan_ceiling_points(scan, ceil_lo)
         incumbent_align = ceiling_alignment(scan_ceil, ceiling_tree, x, y, yaw, CEILING_TAU_M)
         info["incumbent_ceiling_align"] = incumbent_align
+
+        # Every entry is (x, y, yaw, ceiling_alignment, kind), measured on the incumbent's lattice.
+        candidates = []
+        # Refined sibling peaks (same yaw, same sub-cell lattice as the winner).
+        sibling_aligns = []
+        for px, py, pyaw, _s in sibling_peaks:
+            if np.hypot(px - x, py - y) > OVERRIDE_DIST_M:
+                palign = ceiling_alignment(scan_ceil, ceiling_tree, px, py, pyaw, CEILING_TAU_M)
+                sibling_aligns.append(palign)
+                candidates.append((float(px), float(py), float(pyaw), palign, "sibling"))
+        info["sibling_aligns"] = sibling_aligns
+        # Deterministic rack-pitch neighbours: the one-aisle aliases the top-K peaks cannot be
+        # trusted to surface (a spurious far peak can out-align the true bay).
+        for nx, ny, nyaw in rack_pitch_neighbours(x, y, yaw):
+            nalign = ceiling_alignment(scan_ceil, ceiling_tree, nx, ny, nyaw, CEILING_TAU_M)
+            candidates.append((float(nx), float(ny), float(nyaw), nalign, "rack_pitch"))
+        # Refined top-K BEV peaks: the refined candidates make the margin meaningful. This is
+        # the expensive pass (it rebuilds the map FFTs), so it is skipped when the incumbent is
+        # already aligned above the gate -- see CEILING_INCUMBENT_GATE. The deterministic
+        # candidates above still ran, so an alias the gate would have shielded is still caught.
         if incumbent_align < CEILING_INCUMBENT_GATE:
-            cand = best_ceiling_candidate(
-                scan_map_frame, map_points, length, width, slice_bands, slice_weights,
-                query_half_extent_m, scan_ceil, ceiling_tree, tau=CEILING_TAU_M,
-                yaw_candidates_deg=yaw_candidates)
-            # The candidate is a *local* peak; re-running the global search at its yaw would just
-            # re-select the alias. Take its pose as-is -- it is a coarse (0.25 m grid) answer and
-            # the ICP step below refines it -- once it clearly beats the incumbent on the tight
-            # signal. The margin stops a symmetric alias from stealing an already-good answer.
-            if (cand is not None and cand[3] >= CEILING_CANDIDATE_MIN
-                    and np.hypot(cand[0] - x, cand[1] - y) > OVERRIDE_DIST_M
-                    and cand[3] > incumbent_align + CEILING_OVERRIDE_MARGIN):
-                x, y, yaw = float(cand[0]), float(cand[1]), float(cand[2])
-                info["ambiguity_override"] = True
+            for cx, cy, cyaw, calign in best_ceiling_candidate(
+                    scan_map_frame, map_points, length, width, slice_bands, slice_weights,
+                    query_half_extent_m, scan_ceil, ceiling_tree, tau=CEILING_TAU_M,
+                    yaw_candidates_deg=yaw_candidates,
+                    fine_yaw_step_deg=FINE_YAW_STEP_DEG, fine_yaw_win_deg=FINE_YAW_WIN_DEG,
+                    refine_step_m=refine_step_m if refine_step_m else 0.0,
+                    refine_radius_m=REFINE_RADIUS_M):
+                if np.hypot(cx - x, cy - y) > OVERRIDE_DIST_M:
+                    candidates.append((float(cx), float(cy), float(cyaw), calign, "topk"))
+
+        action, chosen = choose_ambiguity_action(incumbent_align, candidates)
+        if chosen is not None:
+            info["candidate_ceiling_align"] = float(chosen[3])
+            info["candidate_pose"] = (float(chosen[0]), float(chosen[1]), float(chosen[2]))
+        if action == "override":
+            x, y, yaw = float(chosen[0]), float(chosen[1]), float(chosen[2])
+            info["ambiguity_override"] = True
+            info["ceiling_decision"] = f"override_{chosen[4]}"
+        elif action == "hedge":
+            info["hedge_pose"] = (float(chosen[0]), float(chosen[1]), float(chosen[2]))
+            info["hedge_weight"] = HEDGE_WEIGHT
+            info["ceiling_decision"] = f"hedge_{chosen[4]}"
+        else:
+            info["ceiling_decision"] = "keep"
 
     # The adaptive path grows the crop until its normals constrain horizontal translation; the
     # fixed path is the shipped 10 m crop, kept for A/B and as the fallback.
@@ -164,6 +216,21 @@ def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width
             fitness = 0.0
     info["icp_crop_radius_m"] = radius
     info["icp_conditioning"] = cond
+
+    # The hedge gets the same ICP refinement as the incumbent, or the second hypothesis would be
+    # left on the BEV lattice and could miss SR@fine even when it is the true bay.
+    if info["hedge_pose"] is not None:
+        hx, hy, hyaw = info["hedge_pose"]
+        if adaptive_crop:
+            hx, hy, hyaw, _hfit, _hr, _hc = adaptive_refine_pose(
+                scan, map_points, hx, hy, hyaw, init_z=SENSOR_HEIGHT_M,
+                crop_ladder=ICP_CROP_LADDER_M, conditioning_tau=conditioning_tau)
+        else:
+            hedge_map = crop_map_near(map_points, hx, hy, ICP_CROP_RADIUS_M)
+            if hedge_map.shape[0] > 100:
+                hx, hy, hyaw, _hfit = refine_pose(scan, hedge_map, hx, hy, hyaw,
+                                                  init_z=SENSOR_HEIGHT_M)
+        info["hedge_refined_pose"] = (float(hx), float(hy), float(hyaw))
 
     if return_pruned:
         return x, y, yaw, score, fitness, per_slice, yaw_candidates is not None
@@ -318,17 +385,28 @@ def main():
              if r[-1].get("icp_crop_radius_m") is not None]
     n_expanded = sum(1 for r in radii if r > ICP_CROP_LADDER_M[0])
     n_override = sum(1 for r in results if r[-1].get("ambiguity_override"))
+    n_hedge = sum(1 for r in results if r[-1].get("hedge_refined_pose") is not None)
     for scenario_id, x, y, yaw, score, fitness, per_slice, pruned, elapsed, icp_info in results:
         if x is None:
             continue
         # answers are in the ORIGINAL map frame (undo the shift above)
         T = pose_matrix_from_xy_yaw(x + x_min, y + y_min, yaw, z=SENSOR_HEIGHT_M)
-        writer.add(scenario_id, T, weight=1.0, k=0)
+        hedge = icp_info.get("hedge_refined_pose")
+        if hedge is not None:
+            # near-tied rack-pitch alias: submit both, incumbent kept as the primary (k=0)
+            w = float(icp_info.get("hedge_weight") or HEDGE_WEIGHT)
+            writer.add(scenario_id, T, weight=1.0 - w, k=0)
+            Th = pose_matrix_from_xy_yaw(hedge[0] + x_min, hedge[1] + y_min, hedge[2],
+                                         z=SENSOR_HEIGHT_M)
+            writer.add(scenario_id, Th, weight=w, k=1)
+        else:
+            writer.add(scenario_id, T, weight=1.0, k=0)
         r_used = icp_info.get("icp_crop_radius_m")
         r_str = "adaptive" if adaptive_crop else "fixed"
         print(f"{scenario_id}: pose=({x + x_min:.2f}, {y + y_min:.2f}, yaw={np.degrees(yaw):.1f}deg) "
               f"score={score:.1f} icp_fitness={fitness:.2f} crop={r_used}m [{r_str}] "
               f"{'reranked ' if icp_info.get('ambiguity_override') else ''}"
+              f"{'hedged ' if hedge is not None else ''}"
               f"slices={[f'{s:.1f}' for s in per_slice]} "
               f"{'pruned' if pruned else 'full-sweep'} ({elapsed:.1f}s)")
 
@@ -339,7 +417,11 @@ def main():
                 "fine_yaw_step_deg": FINE_YAW_STEP_DEG, "fine_yaw_win_deg": FINE_YAW_WIN_DEG,
                 "refine_step_m": refine_step_m, "refine_radius_m": REFINE_RADIUS_M,
                 "refine_top_k": REFINE_TOP_K,
+                "ceiling_override_margin": CEILING_OVERRIDE_MARGIN,
                 "ceiling_incumbent_gate": CEILING_INCUMBENT_GATE,
+                "rack_pitch_m": RACK_PITCH_M,
+                "hedge_tie_margin": HEDGE_TIE_MARGIN,
+                "hedge_weight": HEDGE_WEIGHT,
                 "icp_crop_radius_m": ICP_CROP_RADIUS_M,
                 "icp_adaptive_crop": adaptive_crop,
                 "icp_crop_ladder_m": list(ICP_CROP_LADDER_M),
@@ -350,6 +432,7 @@ def main():
                 "slice_weights": slice_weights,
                 "ambiguity_rerank": ambiguity,
                 "ambiguity_overrides": n_override,
+                "ambiguity_hedges": n_hedge,
                 "orient_prune": map_orientation is not None,
                 "orient_pruned_scenarios": n_pruned,
                 "orient_map_subsample_cap": ORIENT_MAP_SUBSAMPLE_CAP,
