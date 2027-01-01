@@ -1,18 +1,56 @@
-# Eternal GLoc Challenge — Run and Score the Solution
+# Eternal GLoc Challenge — Orientation-Pruned BEV Correlative Localization
 
-This README is the full operating procedure for the submitted solution. It runs the
-**LiDAR pipeline on the default `master` branch** inside the repository's own Dockerfile. No
-local Python installation and no GPU are needed; the only prerequisites are Git and Docker.
+**3rd Place Overall — Eternal Robotics TECHQUEST** · Team DEAAAP (Anirban Dutta, Ansh Sharma, Pranay Bansal, Dhanin Reddy, Emin Saji)
 
-Solution entrypoint (what the evaluator runs to produce the submission):
+Global 6-DoF localization of a kidnapped robot inside an 8.8M-point (202 MB) repetitive warehouse map from a single 3D LiDAR sweep and one forward-facing camera image — running offline and CPU-only inside a restricted Docker container, with no GPS, odometry, or pose prior.
+
+For the full method write-up, failure analysis, and negative results, see **[REPORT.md](REPORT.md)**. For an analysis of the four reference baselines that shipped with the challenge, see **[docs/BASELINES.md](docs/BASELINES.md)** and **[docs/CHALLENGE.md](docs/CHALLENGE.md)**.
+
+![Accuracy across reference baselines and process memory footprint](docs/images/benchmark_overview.png)
+
+## Summary of Results
+
+All scores use the official evaluator in `eval/score.py` (`SR@fine`: translation error $\le 0.5\text{ m}$ and rotation error $\le 5^\circ$). Latency and RSS below were measured on an 8-core AMD Ryzen 7 4700U against the full 8.8M-point warehouse map; single-CPU Docker container reference measurements are listed under [Expected Output](#expected-output).
+
+| Split | Method | Entrypoint | Score | SR@fine | Failures | Time / Scenario | Peak RSS |
+|---|---|---|---:|---:|---:|---:|---:|
+| Dev (40 scenarios) | Stock `bl_bbs` | `baselines/bl_bbs/run.py` | 97.74 | 97.5% (39/40) | 1 | 10.58 s | 1,102 MB |
+| Dev (40 scenarios) | **OP-BBS (ours)** | `baselines/bl_bbs/run.py` | **99.80** | **100.0% (40/40)** | **0** | **1.30 s** (6w) / 3.50 s (1w) | **597 MB** |
+| Dev (40 scenarios) | **OP-BBS + Camera** | `baselines/bl_bbs/run_camera.py` | **99.81** | **100.0% (40/40)** | **0** | 3.23 s (gated) | 597 MB |
+| Stress (300 scenarios) | Unrefined correlative search | `baselines/bl_bbs/run.py` | 90.49 | 89.3% (268/300) | 32 | 9.91 s (1w) | 1,101 MB |
+| Stress (300 scenarios) | **OP-BBS (ours)** | `baselines/bl_bbs/run.py` | **99.07** | **100.0% (300/300)** | **0** | **1.88 s** (4w) | **598 MB** |
+
+Across all 40 dev scenarios, translation error stays $\le 1.6\text{ cm}$ and rotation error $\le 0.11^\circ$. Across all 300 arbitrary-pose stress scenarios, every pose converges within $0.5\text{–}11\text{ cm}$.
+
+## Key Changes Over Stock `bl_bbs`
+
+Sampling (`bl_ga`) and descriptor-retrieval (`bl_retrieval_gicp`) baselines collapse on repetitive warehouse racking; exhaustive 5-band bird's-eye-view (BEV) FFT cross-correlation (`bl_bbs`) is the only formulation that resists structural aliasing. Rather than replacing exhaustive search, we fixed its geometric failure modes and removed its compute and memory bottlenecks:
+
+- **Sensor-to-map Z-band frame alignment (`baselines/bl_bbs/run.py`):** Height bands are derived from the prior map's $z$-extent (floor at $z \approx 0$), whereas raw LiDAR sweeps arrive in the sensor frame (floor at $z \approx -1.0\text{ m}$). Lifting scan coordinates by the $1.0\text{ m}$ rig height before BEV slicing stops floor returns from being dropped and places overhead structure in the right band (`92.56 → 97.34` on the 300-scenario stress split).
+- **Coarse-to-fine yaw and 0.1 m sub-cell refinement (`baselines/common/bev.py`):** Re-correlating at $0.5^\circ$ over $\pm 4.5^\circ$ around the $3^\circ$ coarse winner removes a $110\text{ m}$ quantization alias on dev (`000014`). Direct dot-product re-scoring on a $0.1\text{ m}$ lattice around the top-2 distinct peaks refines translation without a second FFT.
+- **Relative-margin 3D ceiling re-rank and conditioned 10 m ICP (`baselines/common/ambiguity.py`, `icp.py`):** Adjacent rack aisles ($5\text{ m}$ pitch) and $90^\circ / 180^\circ$ flips look near-identical in a 2D height-union BEV. Candidate poses are scored against a KD-tree of non-repetitive 3D ceiling geometry (trusses, lighting, HVAC), overriding on a refined relative margin and hedging near-tied rack-pitch rivals, followed by point-to-plane ICP over an observability-checked $10\text{ m}$ map crop.
+- **Orientation-pruned yaw search and 5-smooth real FFTs (`baselines/common/orientation.py`, `bev.py`):** Projecting mid-height points onto wall-normal histograms exploits Manhattan orthogonality to prune the coarse sweep from $120$ headings to $4$ (with contrast gating and full-sweep fallback, cutting correlations from $600$ to $20$). Hoisting loop-invariant map FFTs, switching to `rfft2`/`irfft2`, and rounding prime FFT padding ($709 \rightarrow 720$, avoiding NumPy's Bluestein fallback) cut search latency with byte-identical scores.
+- **Header-parsed `memmap` `float32` PCD loader (`baselines/common/pcd.py`):** Parsing the binary PCD payload directly via `np.memmap` avoids Open3D's `float64` materialization spike ($1{,}102\text{ MB} \rightarrow 328\text{ MB}$, $12\times$ faster load) and lets worker processes share physical map pages.
+- **Gated one-sided camera edge tie-breaker (`baselines/bl_bbs/run_camera.py`, `tools/diag_camera_pairs.py`):** Projects map edges into the camera with one-sided hit scoring (so unmapped signs and floor markings do not penalize the true pose), invoked only when LiDAR's top-2 distinct bays fall within a $2\%$ margin.
+
+![300-scenario stress split cumulative ablation and failure modes](docs/images/stress_ablation_300.png)
+
+![Per-scenario runtime progression and single-thread stage profile](docs/images/runtime_breakdown.png)
+
+---
+
+## Reproducing the Solution (Docker Runbook)
+
+The guide below is the full operating procedure for running and scoring the LiDAR pipeline (`baselines/bl_bbs/run.py`) inside the repository's pinned Dockerfile. No local Python installation and no GPU are needed; the only prerequisites are Git and Docker.
+
+Solution entrypoint:
 
 ```text
 baselines/bl_bbs/run.py --scenarios scenarios/dev/A --map map/prior_map.pcd \
     --workers 1 --out results-simple/submission.txt
 ```
 
-The section order below follows the submission checklist: **Prerequisites → Installation →
-Project Setup → Execution → Expected Output**, then troubleshooting.
+The section order below follows: **Prerequisites → Installation → Project Setup → Execution → Expected Output**, then troubleshooting.
 
 ---
 
@@ -95,8 +133,8 @@ Run these commands from any folder where you want to keep the project. They work
 PowerShell, Bash, and Zsh:
 
 ```text
-git clone --branch master --single-branch https://github.com/eReh1926/eternal-gloc-challenge-ours.git
-cd eternal-gloc-challenge-ours
+git clone --branch master --single-branch https://github.com/Oniban/eternal-gloc.git
+cd eternal-gloc
 ```
 
 If GitHub requests authentication, sign in with an account that has repository access. Do not

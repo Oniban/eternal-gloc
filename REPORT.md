@@ -4,8 +4,6 @@ We localise a kidnapped robot from one LiDAR sweep against a prior 3D map, with 
 gated second signal. The submitted artefact is **runnable code**: the company substitutes its
 own map and scenarios via `--map` / `--scenarios` and runs it.
 
-Superseded development notes are in the git history of `pranay-ansh-tech`.
-
 ---
 
 ## 1. Method
